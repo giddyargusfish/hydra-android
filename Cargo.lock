@@ -2530,6 +2530,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hydra-jni"
+version = "0.1.0"
+dependencies = [
+ "hya-ffi",
+ "jni 0.21.1",
+]
+
+[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"

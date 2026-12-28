@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/hydra-core", "crates/hydra-net", "crates/hydra-stream", "crates/hydra-ffi", "crates/hydra-cli", "crates/hydra-gui", "crates/hydra-host", "crates/hydra-updater", "crates/hydra-plugin-api", "crates/hydra-plugin", "crates/hydra-plugin-sdk", "crates/hydra-plugin-cli"]
+members = ["crates/hydra-core", "crates/hydra-net", "crates/hydra-stream", "crates/hydra-ffi", "crates/hydra-jni", "crates/hydra-cli", "crates/hydra-gui", "crates/hydra-host", "crates/hydra-updater", "crates/hydra-plugin-api", "crates/hydra-plugin", "crates/hydra-plugin-sdk", "crates/hydra-plugin-cli"]
 resolver = "2"
 
 [workspace.package]
