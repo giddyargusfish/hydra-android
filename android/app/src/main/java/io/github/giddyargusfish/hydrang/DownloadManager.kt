@@ -422,9 +422,14 @@ class DownloadManager private constructor(private val context: Context) {
 
     fun refresh() {
         lastRefresh = System.currentTimeMillis()
-        val ids = runCatching { HydraNative.listJobs(engine) }.getOrElse { return }
+        val ids: LongArray = try {
+            HydraNative.listJobs(engine)
+        } catch (t: Throwable) {
+            Log.w(TAG, "list jobs failed", t)
+            return
+        }
         val allowed = networkAllowed()
-        val list = ids.mapNotNull { id ->
+        val list: List<DownloadItem> = ids.toList().mapNotNull { id: Long ->
             runCatching {
                 val n = HydraNative.jobNumbers(engine, id)
                 val s = HydraNative.jobStrings(engine, id)
@@ -451,7 +456,7 @@ class DownloadManager private constructor(private val context: Context) {
                     )
                 }
             }.getOrNull()
-        }.sortedByDescending { it.createdAtMs }
+        }.sortedByDescending { item -> item.createdAtMs }
         _items.value = list
         Notifications.updateProgress(context, list)
     }
