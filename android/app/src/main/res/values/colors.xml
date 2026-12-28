@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Adaptive icon background behind the Hydra logo (docs/logo.png). -->
+    <color name="ic_launcher_background">#FFFFFF</color>
+    <color name="hydra_teal">#0E2A35</color>
+</resources>

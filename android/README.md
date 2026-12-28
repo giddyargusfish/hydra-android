@@ -1,7 +1,7 @@
 # HydraNG (Android)
 
-Android app for the Hydra download engine. M0 spike: one screen that runs one
-download through libhydra.
+Android app for the Hydra download engine, modelled on the desktop Hydra
+Download Manager. Feature status: [docs/port-plan.md](../docs/port-plan.md).
 
 ## Layout
 
@@ -21,6 +21,12 @@ gradle -p android assembleDebug   # Gradle 8.14+, JDK 17
 ```
 
 The APK lands in `android/app/build/outputs/apk/debug/`.
+
+## UI strings
+
+UI text is written in English in the Kotlin code and looked up with `tr("...")`.
+After changing UI text run `python3 android/tools/gen_strings.py` to regenerate
+`res/values*/strings_ui.xml`; translations live in `android/tools/i18n/<locale>.json`.
 
 ## CI
 
