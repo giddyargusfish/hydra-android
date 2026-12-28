@@ -7,7 +7,9 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 
@@ -16,15 +18,21 @@ object Notifications {
     const val PROGRESS_ID = 1
     private const val CHANNEL_PROGRESS = "progress"
     private const val CHANNEL_DONE = "done"
+    private const val CHANNEL_EVENTS = "events"
+    private const val QUEUE_ID_BASE = 200
+    private const val BOOT_ID = 300
 
     fun createChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = context.getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_PROGRESS, "Download progress", NotificationManager.IMPORTANCE_LOW),
+            NotificationChannel(CHANNEL_PROGRESS, context.tr("Download progress"), NotificationManager.IMPORTANCE_LOW),
         )
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_DONE, "Finished downloads", NotificationManager.IMPORTANCE_DEFAULT),
+            NotificationChannel(CHANNEL_DONE, context.tr("Finished downloads"), NotificationManager.IMPORTANCE_DEFAULT),
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_EVENTS, context.tr("Queues, scheduler and failures"), NotificationManager.IMPORTANCE_DEFAULT),
         )
     }
 
@@ -43,14 +51,14 @@ object Notifications {
         val done = active.sumOf { it.downloaded }
         val speed = running.sumOf { it.bytesPerSecond }
         val title = when {
-            running.isNotEmpty() -> if (running.size == 1) running[0].fileName else "Downloading ${running.size} files"
-            active.any { it.saving } -> "Saving to Downloads"
-            active.any { it.waitingForNetwork } -> "Waiting for network"
-            active.isNotEmpty() -> "Waiting to resume"
+            running.isNotEmpty() -> if (running.size == 1) running[0].fileName else context.tr("Downloading files") + ": ${running.size}"
+            active.any { it.saving } -> context.tr("Saving to Downloads")
+            active.any { it.waitingForNetwork } -> context.tr("Waiting for network")
+            active.isNotEmpty() -> context.tr("Waiting to resume")
             else -> "HydraNG"
         }
         val text = buildString {
-            if (total > 0) append("${formatBytes(done)} of ${formatBytes(total)}")
+            if (total > 0) append("${formatBytes(done)} / ${formatBytes(total)}")
             if (speed > 0) append(" · ${formatBytes(speed)}/s")
         }
         val pauseAll = PendingIntent.getBroadcast(
@@ -60,7 +68,7 @@ object Notifications {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val builder = NotificationCompat.Builder(context, CHANNEL_PROGRESS)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setSmallIcon(R.drawable.ic_stat_hydra)
             .setContentTitle(title)
             .setContentText(text)
             .setOngoing(true)
@@ -73,7 +81,7 @@ object Notifications {
         } else if (running.isNotEmpty()) {
             builder.setProgress(0, 0, true)
         }
-        if (running.isNotEmpty()) builder.addAction(0, "Pause all", pauseAll)
+        if (running.isNotEmpty()) builder.addAction(0, context.tr("Pause All"), pauseAll)
         return builder.build()
     }
 
@@ -88,15 +96,71 @@ object Notifications {
         post(context, PROGRESS_ID, progressNotification(context, items))
     }
 
-    fun showCompleted(context: Context, jobId: Long, name: String) {
-        val n = NotificationCompat.Builder(context, CHANNEL_DONE)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+    fun showCompleted(context: Context, jobId: Long, name: String, uri: String?) {
+        val b = NotificationCompat.Builder(context, CHANNEL_DONE)
+            .setSmallIcon(R.drawable.ic_stat_hydra)
             .setContentTitle(name)
-            .setContentText("Download complete")
+            .setContentText(context.tr("Download complete"))
+            .setAutoCancel(true)
+            .setContentIntent(openAppIntent(context))
+        if (!uri.isNullOrBlank()) {
+            val ext = name.substringAfterLast('.', "").lowercase()
+            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+            val view = Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(uri), mime)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            val pi = PendingIntent.getActivity(
+                context, (jobId % 100_000).toInt() + 5_000,
+                Intent.createChooser(view, context.tr("Open with")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            b.addAction(0, context.tr("Open"), pi)
+        }
+        post(context, (jobId % 100_000).toInt() + 1_000, b.build())
+    }
+
+    fun showFailed(context: Context, jobId: Long, name: String) {
+        val n = NotificationCompat.Builder(context, CHANNEL_EVENTS)
+            .setSmallIcon(R.drawable.ic_stat_hydra)
+            .setContentTitle(name)
+            .setContentText(context.tr("Download failed"))
             .setAutoCancel(true)
             .setContentIntent(openAppIntent(context))
             .build()
         post(context, (jobId % 100_000).toInt() + 1_000, n)
+    }
+
+    fun showQueueDone(context: Context, queue: String) {
+        val n = NotificationCompat.Builder(context, CHANNEL_EVENTS)
+            .setSmallIcon(R.drawable.ic_stat_hydra)
+            .setContentTitle(queue)
+            .setContentText(context.tr("Every download in the queue is done"))
+            .setAutoCancel(true)
+            .setContentIntent(openAppIntent(context))
+            .build()
+        post(context, QUEUE_ID_BASE + (queue.hashCode() and 0x3f), n)
+    }
+
+    /** The scheduler started a queue but Android would not let the service start from the background. */
+    fun showScheduledStart(context: Context, queue: String) {
+        val n = NotificationCompat.Builder(context, CHANNEL_EVENTS)
+            .setSmallIcon(R.drawable.ic_stat_hydra)
+            .setContentTitle(context.tr("Scheduled queue started") + ": " + queue)
+            .setContentText(context.tr("Tap to keep it downloading in the background"))
+            .setAutoCancel(true)
+            .setContentIntent(openAppIntent(context))
+            .build()
+        post(context, QUEUE_ID_BASE + 64 + (queue.hashCode() and 0x3f), n)
+    }
+
+    fun showResumeAfterBoot(context: Context, count: Int) {
+        val n = NotificationCompat.Builder(context, CHANNEL_EVENTS)
+            .setSmallIcon(R.drawable.ic_stat_hydra)
+            .setContentTitle(context.tr("Unfinished downloads") + ": $count")
+            .setContentText(context.tr("Tap to resume them"))
+            .setAutoCancel(true)
+            .setContentIntent(openAppIntent(context))
+            .build()
+        post(context, BOOT_ID, n)
     }
 
     private fun post(context: Context, id: Int, notification: Notification) {

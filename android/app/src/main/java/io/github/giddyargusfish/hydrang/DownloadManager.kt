@@ -9,6 +9,7 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Log
 import android.webkit.MimeTypeMap
@@ -21,7 +22,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+import java.io.InputStream
+import java.net.URI
 import java.net.URLDecoder
 
 private const val TAG = "HydraNG"
@@ -40,29 +46,80 @@ data class DownloadItem(
     val etaSeconds: Long,
     val connections: Long,
     val createdAtMs: Long,
+    val startedAtMs: Long = 0,
+    val finishedAtMs: Long = 0,
+    val averageBps: Long = 0,
+    val activeSources: Long = 0,
+    val completedRanges: Long = 0,
+    val totalRanges: Long = 0,
+    val retryCount: Long = 0,
+    val stallCount: Long = 0,
     /** The user wants this job running; HydraNG resumes it whenever it can. */
     val wanted: Boolean,
     /** Waiting for a network that the settings allow. */
     val waitingForNetwork: Boolean,
-    /** content:// Uri in Downloads/HydraNG once the finished file was moved there. */
+    /** content:// Uri of the finished file once it was moved out of app storage. */
     val savedUri: String?,
     val saving: Boolean,
+    val meta: JobMeta = JobMeta(),
+    val blockedByQuota: Boolean = false,
 ) {
     val fraction: Float get() = if (total > 0) (downloaded.toDouble() / total).toFloat().coerceIn(0f, 1f) else 0f
+    val category: String get() = meta.category
+    val queue: String? get() = meta.queue
+    val isFinished: Boolean get() = state == JobState.COMPLETED
+    val size: Long get() = if (total > 0) total else downloaded
 }
 
-data class Settings(val wifiOnly: Boolean = false, val maxDownloads: Int = 3)
+/** Everything the Add URL / batch dialogs can ask for. */
+data class AddRequest(
+    /** Main URL first, then mirrors. */
+    val urls: List<String>,
+    val fileName: String? = null,
+    /** null = by extension. */
+    val category: String? = null,
+    /** null = not in a queue. */
+    val queue: String? = null,
+    val startNow: Boolean = true,
+    val description: String = "",
+    val user: String = "",
+    val password: String = "",
+    val referer: String = "",
+    val cookie: String = "",
+    val connections: Int = 0,
+    val speedLimit: Long = 0,
+    val checksumAlgo: ChecksumAlgo = ChecksumAlgo.NONE,
+    val checksumHex: String = "",
+    /** null = the Options setting. */
+    val duplicate: DuplicateAction? = null,
+)
+
+sealed class AddResult {
+    data class Added(val id: Long) : AddResult()
+    data class Failed(val message: String) : AddResult()
+    data class Duplicate(val fileName: String) : AddResult()
+    object Skipped : AddResult()
+}
+
+data class SourceInfo(
+    val url: String, val bytes: Long, val bps: Long, val latencyUs: Long,
+    val connections: Long, val errors: Long, val active: Boolean,
+)
 
 /**
- * Owns the single hydra engine for the process.
+ * Owns the single hydra engine for the process, HydraNG's per-job metadata,
+ * the queues and the settings.
  *
  * Robust resume, in one paragraph: hydra keeps a range map per job and writes
  * it to [stateFile]. HydraNG remembers which jobs the user wants running
  * ("wanted", in SharedPreferences). Whenever something changes (a network
- * comes or goes, Wi-Fi hands over to mobile, a job fails, the process starts
- * again after being killed) [reconcile] pauses or resumes the wanted jobs so
- * that they run exactly when the settings allow, and each resume fetches only
- * the ranges that are still missing.
+ * comes or goes, Wi-Fi hands over to mobile, a job fails, a queue starts, the
+ * process starts again after being killed) [reconcile] pauses or resumes the
+ * wanted jobs so that they run exactly when the settings allow, and each
+ * resume fetches only the ranges that are still missing.
+ *
+ * Queues sit on top of "wanted": a running queue marks its next members
+ * wanted, up to its files-at-once, as earlier ones finish.
  */
 class DownloadManager private constructor(private val context: Context) {
 
@@ -74,7 +131,7 @@ class DownloadManager private constructor(private val context: Context) {
                 instance ?: DownloadManager(context.applicationContext).also { instance = it }
             }
 
-        private const val MAX_AUTO_RETRIES = 8
+        fun peek(): DownloadManager? = instance
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -84,29 +141,34 @@ class DownloadManager private constructor(private val context: Context) {
     val workDir: File = (context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: File(context.filesDir, "downloads"))
         .also { it.mkdirs() }
     private val stateFile = File(context.filesDir, "hydra-state.json")
+    private val metaFile = File(context.filesDir, "hydrang-jobs.json")
+
+    private val _settings = MutableStateFlow(loadSettings())
+    val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
     val engineVersion: String = runCatching { HydraNative.version() }.getOrElse { "unavailable" }
-    private val engine: Long = HydraNative.engineCreate("HydraNG/${BuildConfig.VERSION_NAME} (Android)", stateFile.absolutePath)
+
+    /** Connections/user agent the engine was created with (changes apply after a restart). */
+    val engineConnections: Int = _settings.value.connections
+    private val engine: Long = HydraNative.engineCreate(
+        _settings.value.userAgent.ifBlank { "HydraNG/${BuildConfig.VERSION_NAME} (Android)" },
+        stateFile.absolutePath,
+        _settings.value.connections,
+        _settings.value.effectiveSpeedLimit(),
+    )
 
     private val _items = MutableStateFlow<List<DownloadItem>>(emptyList())
     val items: StateFlow<List<DownloadItem>> = _items.asStateFlow()
 
-    private val _settings = MutableStateFlow(
-        Settings(prefs.getBoolean("wifi_only", false), prefs.getInt("max_downloads", 3)),
-    )
-    val settings: StateFlow<Settings> = _settings.asStateFlow()
+    private val _queues = MutableStateFlow(loadQueues())
+    val queues: StateFlow<List<QueueDef>> = _queues.asStateFlow()
 
     private val _errors = MutableStateFlow<String?>(null)
     val errors: StateFlow<String?> = _errors.asStateFlow()
 
     // Guarded by [lock].
     private val wanted = prefs.getStringSet("wanted", emptySet())!!.mapNotNull { it.toLongOrNull() }.toMutableSet()
-    private val saved = HashMap<Long, String>().apply {
-        prefs.getStringSet("saved", emptySet())!!.forEach { entry ->
-            val id = entry.substringBefore('|').toLongOrNull() ?: return@forEach
-            put(id, entry.substringAfter('|'))
-        }
-    }
+    private val meta = HashMap<Long, JobMeta>()
     private val saving = HashSet<Long>()
     private val retries = HashMap<Long, Int>()
     private val retryAt = HashMap<Long, Long>()
@@ -116,69 +178,167 @@ class DownloadManager private constructor(private val context: Context) {
     @Volatile private var metered = true
     @Volatile private var currentNetwork: Network? = null
     @Volatile private var lastRefresh = 0L
+    @Volatile private var quotaBlocked = false
+    private var lastTotalBytes = -1L
 
     init {
+        loadMeta()
         HydraNative.setMaxJobs(engine, _settings.value.maxDownloads)
+        runCatching { HydraNative.setLogLevel(engine, _settings.value.logLevel) }
         val restored = runCatching { HydraNative.engineRestore(engine) }
             .onFailure { Log.w(TAG, "restore failed", it) }
             .getOrDefault(0)
-        Log.i(TAG, "engine ${engineVersion}, restored $restored job(s)")
-        // Jobs the engine no longer knows can't be wanted.
+        AppLog.i("engine libhydra $engineVersion started, restored $restored job(s)")
         val known = HydraNative.listJobs(engine).toSet()
         synchronized(lock) {
             wanted.retainAll(known)
-            saved.keys.retainAll(known)
+            meta.keys.retainAll(known)
+            // Jobs from M1 (or created before metadata existed) get metadata now.
+            for (id in known) if (id !in meta) {
+                val s = runCatching { HydraNative.jobStrings(engine, id) }.getOrNull()
+                val n = runCatching { HydraNative.jobNumbers(engine, id) }.getOrNull()
+                val name = s?.let { File(it[1]).name.ifBlank { it[2] } } ?: ""
+                meta[id] = JobMeta(category = Categories.forName(name, _settings.value.categories), addedAt = n?.get(7) ?: System.currentTimeMillis())
+            }
+            // Migrate M1's "saved" set (id|uri) into metadata.
+            prefs.getStringSet("saved", null)?.forEach { entry ->
+                val id = entry.substringBefore('|').toLongOrNull() ?: return@forEach
+                meta[id]?.let { meta[id] = it.copy(savedUri = entry.substringAfter('|')) }
+            }
+            prefs.edit().remove("saved").apply()
+            // Credentials and per-job limits the engine does not keep across restarts.
+            meta.forEach { (id, m) ->
+                if (m.user.isNotEmpty()) call { HydraNative.jobSetCredentials(engine, id, m.user, m.password) }
+                if (m.speedLimit > 0) call { HydraNative.jobSetMaxBytesPerSecond(engine, id, m.speedLimit) }
+            }
             persistLocked()
         }
+        quotaBlocked = quotaExceeded()
         watchNetwork()
         startEventLoop()
         startTicker()
         refresh()
         // Finished while the process was dying, before the move to Downloads.
-        _items.value.filter { it.state == JobState.COMPLETED && synchronized(lock) { it.id !in saved } }
+        _items.value.filter { it.state == JobState.COMPLETED && it.meta.savedUri == null }
             .forEach { onCompleted(it.id) }
         // Restored jobs come back PAUSED; resume the ones the user wanted.
         reconcile()
     }
 
-    // ---- user actions -------------------------------------------------
+    // ---- adding ---------------------------------------------------------
 
-    /** Adds and starts a download. Returns null on success, or an error message. */
-    fun add(url: String, requestedName: String?): String? {
-        val clean = url.trim()
-        if (!clean.startsWith("http://", true) && !clean.startsWith("https://", true) && !clean.startsWith("ftp://", true)) {
-            return "Enter an http, https or ftp link"
+    fun add(request: AddRequest): AddResult {
+        val urls = request.urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val main = urls.firstOrNull() ?: return AddResult.Failed("Enter a link")
+        for (u in urls) {
+            if (!u.startsWith("http://", true) && !u.startsWith("https://", true) && !u.startsWith("ftp://", true)) {
+                return AddResult.Failed("Enter an http, https or ftp link: $u")
+            }
         }
-        val name = sanitize(requestedName?.takeIf { it.isNotBlank() } ?: fileNameFromUrl(clean))
-        val file = uniqueFile(name)
+        val s = _settings.value
+        val name = sanitize(request.fileName?.takeIf { it.isNotBlank() } ?: fileNameFromUrl(main))
+        val existing = _items.value.filter { it.fileName.equals(name, true) || it.url == main }
+        val clash = existing.isNotEmpty() || File(workDir, name).exists()
+        val file: File = if (!clash) {
+            File(workDir, name)
+        } else {
+            when (request.duplicate ?: s.duplicateAction) {
+                DuplicateAction.ASK -> return AddResult.Duplicate(name)
+                DuplicateAction.SKIP -> {
+                    AppLog.i("skipped duplicate $name")
+                    return AddResult.Skipped
+                }
+                DuplicateAction.RENAME -> uniqueFile(name)
+                DuplicateAction.OVERWRITE -> {
+                    existing.filter { it.fileName.equals(name, true) }.forEach { removeNow(it.id, deleteFile = true) }
+                    File(workDir, name).delete()
+                    File(workDir, name)
+                }
+            }
+        }
+        val host = runCatching { URI(main).host ?: "" }.getOrDefault("")
+        val login = if (request.user.isBlank()) s.logins.firstOrNull { host.isNotEmpty() && (host == it.host || host.endsWith("." + it.host)) } else null
+        val user = request.user.ifBlank { login?.user ?: "" }
+        val password = if (request.user.isBlank()) login?.password ?: "" else request.password
+        val headers = ArrayList<String>()
+        if (request.referer.isNotBlank()) headers += listOf("Referer", request.referer.trim())
+        if (request.cookie.isNotBlank()) headers += listOf("Cookie", request.cookie.trim())
+        if (s.userAgent.isNotBlank()) headers += listOf("User-Agent", s.userAgent.trim())
+        val proxyOn = s.proxyType != ProxyType.NONE && s.proxyHost.isNotBlank()
+        val numbers = longArrayOf(
+            (request.connections.takeIf { it > 0 } ?: s.connections).toLong(),
+            0,
+            1,
+            request.speedLimit,
+            if (request.checksumHex.isNotBlank()) request.checksumAlgo.ffi.toLong() else 0,
+            if (proxyOn) s.proxyType.ffi.toLong() else 0,
+            s.proxyPort.toLong(),
+            0,
+        )
+        val strings = arrayOf<String?>(
+            request.checksumHex.trim().takeIf { it.isNotEmpty() },
+            if (proxyOn) s.proxyHost.trim() else null,
+            if (proxyOn) s.proxyUser.ifBlank { null } else null,
+            if (proxyOn) s.proxyPass.ifBlank { null } else null,
+            user.ifBlank { null },
+            password.ifBlank { null },
+        )
         return runCatching {
-            val id = HydraNative.createJob(engine, clean, file.absolutePath)
+            val id = HydraNative.createJobEx(engine, urls.toTypedArray(), file.absolutePath, numbers, strings, headers.toTypedArray())
+            val category = request.category ?: Categories.forName(file.name, s.categories)
             synchronized(lock) {
-                wanted += id
+                meta[id] = JobMeta(
+                    category = category,
+                    queue = request.queue,
+                    queueOrder = System.currentTimeMillis(),
+                    description = request.description,
+                    mirrors = urls.drop(1),
+                    user = user, password = password,
+                    speedLimit = request.speedLimit,
+                    connections = request.connections,
+                    checksumAlgo = if (request.checksumHex.isNotBlank()) request.checksumAlgo.name else "",
+                    checksumHex = request.checksumHex.trim(),
+                    referer = request.referer,
+                    lastTryAt = if (request.startNow) System.currentTimeMillis() else 0,
+                )
+                if (request.startNow) wanted += id
                 persistLocked()
             }
+            AppLog.i("added ${file.name} ($main)${if (urls.size > 1) " with ${urls.size - 1} mirror(s)" else ""}")
             reconcile()
-            refresh()
-            DownloadService.ensureRunning(context)
-            null
-        }.getOrElse { it.message ?: "Could not add the download" }
+            if (request.startNow || queueRunning(request.queue)) DownloadService.ensureRunning(context)
+            AddResult.Added(id)
+        }.getOrElse { AddResult.Failed(it.message ?: "Could not add the download") }
     }
 
-    fun pause(id: Long) {
+    private fun queueRunning(name: String?) = name != null && _queues.value.any { it.name == name && it.running }
+
+    // ---- download actions -------------------------------------------------
+
+    fun pause(id: Long) = pause(listOf(id))
+
+    fun pause(ids: Collection<Long>) {
         synchronized(lock) {
-            wanted -= id
-            retryAt -= id
+            wanted -= ids.toSet()
+            ids.forEach { retryAt -= it }
             persistLocked()
         }
-        call { HydraNative.jobPause(engine, id) }
+        ids.forEach { id -> call { HydraNative.jobPause(engine, id) } }
         snapshotSoon()
+        refresh()
     }
 
-    fun resume(id: Long) {
+    fun resume(id: Long) = resume(listOf(id))
+
+    fun resume(ids: Collection<Long>) {
+        val now = System.currentTimeMillis()
         synchronized(lock) {
-            wanted += id
-            retries -= id
-            retryAt -= id
+            ids.forEach { id ->
+                wanted += id
+                retries -= id
+                retryAt -= id
+                meta[id]?.let { meta[id] = it.copy(lastTryAt = now, queueGaveUp = false) }
+            }
             persistLocked()
         }
         reconcile()
@@ -195,59 +355,398 @@ class DownloadManager private constructor(private val context: Context) {
         }
         ids.forEach { id -> call { HydraNative.jobPause(engine, id) } }
         snapshotSoon()
+        refresh()
+    }
+
+    /** Desktop "Stop All": every download and every running queue. */
+    fun stopAll() {
+        _queues.value.filter { it.running }.forEach { stopQueue(it.name, sound = false) }
+        pauseAll()
     }
 
     /** Removes a job from the list. [deleteFile] also deletes the partial or saved file. */
     fun remove(id: Long, deleteFile: Boolean) {
-        scope.launch {
-            val item = _items.value.firstOrNull { it.id == id }
-            synchronized(lock) {
-                wanted -= id
-                retryAt -= id
-                persistLocked()
-            }
-            if (item != null && !item.state.isTerminal && item.state != JobState.CREATED) {
-                call { HydraNative.jobCancel(engine, id, deleteFile) }
-                // A running job reaches CANCELLED once its transfer unwinds.
-                for (attempt in 0 until 30) {
-                    val s = runCatching { JobState.from(HydraNative.jobNumbers(engine, id)[0].toInt()) }.getOrNull()
-                    if (s == null || s.isTerminal) break
-                    delay(100)
-                }
-            }
-            call { HydraNative.jobRemove(engine, id) }
-            if (deleteFile && item != null) {
-                File(item.outputPath).delete()
-                item.savedUri?.let { runCatching { context.contentResolver.delete(Uri.parse(it), null, null) } }
-            }
-            synchronized(lock) {
-                saved -= id
-                persistLocked()
-            }
-            snapshotSoon()
-            refresh()
+        scope.launch { removeNow(id, deleteFile) }
+    }
+
+    fun remove(ids: Collection<Long>, deleteFile: Boolean) {
+        scope.launch { ids.forEach { removeNow(it, deleteFile) } }
+    }
+
+    /** Desktop "Delete Completed": forget finished downloads, keep their files. */
+    fun deleteCompleted(): Int {
+        val done = _items.value.filter { it.state == JobState.COMPLETED && !it.saving }.map { it.id }
+        remove(done, deleteFile = false)
+        return done.size
+    }
+
+    private fun removeNow(id: Long, deleteFile: Boolean) {
+        val item = _items.value.firstOrNull { it.id == id }
+        synchronized(lock) {
+            wanted -= id
+            retryAt -= id
+            persistLocked()
+        }
+        if (item != null && !item.state.isTerminal && item.state != JobState.CREATED) {
+            call { HydraNative.jobCancel(engine, id, deleteFile) }
+            waitTerminal(id)
+        }
+        call { HydraNative.jobRemove(engine, id) }
+        if (deleteFile && item != null) {
+            File(item.outputPath).delete()
+            item.savedUri?.let { deleteContent(it) }
+        }
+        synchronized(lock) {
+            meta -= id
+            persistLocked()
+        }
+        AppLog.i("removed ${item?.fileName ?: id}${if (deleteFile) " and its file" else ""}")
+        snapshotSoon()
+        refresh()
+    }
+
+    private fun waitTerminal(id: Long) {
+        // A running job reaches CANCELLED once its transfer unwinds.
+        for (attempt in 0 until 30) {
+            val s = runCatching { JobState.from(HydraNative.jobNumbers(engine, id)[0].toInt()) }.getOrNull()
+            if (s == null || s.isTerminal) break
+            Thread.sleep(100)
         }
     }
 
-    fun updateSettings(newSettings: Settings) {
-        _settings.value = newSettings
-        prefs.edit()
-            .putBoolean("wifi_only", newSettings.wifiOnly)
-            .putInt("max_downloads", newSettings.maxDownloads)
-            .apply()
-        call { HydraNative.setMaxJobs(engine, newSettings.maxDownloads) }
+    /** Desktop "Redownload": throw away what was fetched and start from zero. */
+    fun redownload(id: Long) {
+        scope.launch {
+            val item = _items.value.firstOrNull { it.id == id } ?: return@launch
+            if (item.state == JobState.COMPLETED) {
+                // A completed job can't be restarted; add it again with the same settings.
+                val m = item.meta
+                val r = add(
+                    AddRequest(
+                        urls = listOf(item.url) + m.mirrors, fileName = item.fileName, category = m.category,
+                        queue = m.queue, startNow = true, description = m.description, user = m.user,
+                        password = m.password, referer = m.referer, connections = m.connections, speedLimit = m.speedLimit,
+                        checksumAlgo = runCatching { ChecksumAlgo.valueOf(m.checksumAlgo) }.getOrDefault(ChecksumAlgo.NONE),
+                        checksumHex = m.checksumHex, duplicate = DuplicateAction.RENAME,
+                    ),
+                )
+                if (r is AddResult.Added) removeNow(id, deleteFile = false) else if (r is AddResult.Failed) reportError(r.message)
+            } else {
+                call { HydraNative.jobCancel(engine, id, true) }
+                waitTerminal(id)
+                resume(id)
+            }
+        }
+    }
+
+    fun setJobSpeedLimit(id: Long, bps: Long) {
+        call { HydraNative.jobSetMaxBytesPerSecond(engine, id, bps) }
+        updateMeta(id) { it.copy(speedLimit = bps) }
+    }
+
+    fun setCredentials(id: Long, user: String, password: String) {
+        call { HydraNative.jobSetCredentials(engine, id, user.ifBlank { null }, password.ifBlank { null }) }
+        updateMeta(id) { it.copy(user = user, password = password) }
+    }
+
+    fun setCategory(id: Long, category: String) = updateMeta(id) { it.copy(category = category) }
+
+    fun setDescription(id: Long, text: String) = updateMeta(id) { it.copy(description = text) }
+
+    /** Moves downloads into a queue (null removes them from their queue). */
+    fun moveToQueue(ids: Collection<Long>, queue: String?) {
+        val base = System.currentTimeMillis()
+        synchronized(lock) {
+            ids.forEachIndexed { i, id -> meta[id]?.let { meta[id] = it.copy(queue = queue, queueOrder = base + i, queueGaveUp = false) } }
+            persistLocked()
+        }
         reconcile()
     }
+
+    /** Moves a queued download up (-1) or down (+1) in its queue. */
+    fun moveInQueue(id: Long, delta: Int) {
+        synchronized(lock) {
+            val q = meta[id]?.queue ?: return
+            val members = meta.entries.filter { it.value.queue == q }.sortedBy { it.value.queueOrder }.map { it.key }.toMutableList()
+            val i = members.indexOf(id)
+            val j = (i + delta).coerceIn(0, members.lastIndex)
+            if (i < 0 || i == j) return
+            members.removeAt(i)
+            members.add(j, id)
+            members.forEachIndexed { k, mid -> meta[mid] = meta[mid]!!.copy(queueOrder = k.toLong()) }
+            persistLocked()
+        }
+        refresh()
+    }
+
+    /** Renames a download. Not while it runs. Returns an error message or null. */
+    fun rename(id: Long, newName: String): String? {
+        val item = _items.value.firstOrNull { it.id == id } ?: return "Download not found"
+        val name = sanitize(newName)
+        if (item.state.isActive) return "Stop the download before renaming it"
+        val saved = item.savedUri
+        return runCatching {
+            if (saved != null) {
+                val uri = Uri.parse(saved)
+                if (DocumentsContract.isDocumentUri(context, uri) && saved.contains("/tree/")) {
+                    val newUri = DocumentsContract.renameDocument(context.contentResolver, uri, name) ?: uri
+                    updateMeta(id) { it.copy(savedUri = newUri.toString()) }
+                } else {
+                    context.contentResolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, name) }, null, null)
+                }
+            }
+            val target = File(File(item.outputPath).parentFile ?: workDir, name)
+            if (File(item.outputPath).exists()) File(item.outputPath).renameTo(target)
+            HydraNative.jobSetOutputPath(engine, id, target.absolutePath)
+            snapshotSoon()
+            refresh()
+            null
+        }.getOrElse { it.message ?: "Rename failed" }
+    }
+
+    fun sources(id: Long): List<SourceInfo> = runCatching {
+        HydraNative.jobSources(engine, id).mapNotNull { line ->
+            val p = line.split('\t')
+            if (p.size < 7) null else SourceInfo(p[0], p[1].toLongOrNull() ?: 0, p[2].toLongOrNull() ?: 0, p[3].toLongOrNull() ?: 0, p[4].toLongOrNull() ?: 0, p[5].toLongOrNull() ?: 0, p[6] == "1")
+        }
+    }.getOrDefault(emptyList())
+
+    /** Opens the finished (or partial) file for reading. */
+    fun openInput(item: DownloadItem): InputStream? =
+        item.savedUri?.let { runCatching { context.contentResolver.openInputStream(Uri.parse(it)) }.getOrNull() }
+            ?: File(item.outputPath).takeIf { it.exists() }?.inputStream()
+
+    /** Hashes the file on the phone. Returns the hex digest. */
+    suspend fun verify(id: Long, algo: ChecksumAlgo, onProgress: (Long) -> Unit): String = withContext(Dispatchers.IO) {
+        val item = _items.value.firstOrNull { it.id == id } ?: error("Download not found")
+        val input = openInput(item) ?: error("The file is no longer there")
+        val hex = Checksums.hash(input, algo, onProgress)
+        updateMeta(id) { it.copy(verified = "${algo.label} $hex") }
+        AppLog.i("${algo.label} of ${item.fileName}: $hex")
+        hex
+    }
+
+    private fun updateMeta(id: Long, f: (JobMeta) -> JobMeta) {
+        synchronized(lock) {
+            meta[id]?.let { meta[id] = f(it) }
+            persistLocked()
+        }
+        refresh()
+    }
+
+    // ---- queues -------------------------------------------------------------
+
+    fun startQueue(name: String) {
+        updateQueues { list -> list.map { if (it.name == name) it.copy(running = true) else it } }
+        synchronized(lock) {
+            meta.entries.filter { it.value.queue == name }.forEach { (id, m) -> meta[id] = m.copy(queueGaveUp = false) }
+            persistLocked()
+        }
+        AppLog.i("queue \"$name\" started")
+        Sounds.play(context, _settings.value, SoundEvent.QUEUE_START)
+        reconcile()
+        DownloadService.ensureRunning(context)
+    }
+
+    fun stopQueue(name: String, sound: Boolean = true) {
+        updateQueues { list -> list.map { if (it.name == name) it.copy(running = false) else it } }
+        val ids = synchronized(lock) { meta.filter { it.value.queue == name }.keys.toList() }
+        pause(ids)
+        AppLog.i("queue \"$name\" stopped")
+        if (sound) Sounds.play(context, _settings.value, SoundEvent.QUEUE_STOP)
+    }
+
+    fun saveQueue(def: QueueDef, oldName: String? = null) {
+        updateQueues { list ->
+            val key = oldName ?: def.name
+            if (list.any { it.name == key }) list.map { if (it.name == key) def.copy(builtin = it.builtin, running = it.running) else it } else list + def
+        }
+        if (oldName != null && oldName != def.name) {
+            synchronized(lock) {
+                meta.entries.filter { it.value.queue == oldName }.forEach { (id, m) -> meta[id] = m.copy(queue = def.name) }
+                persistLocked()
+            }
+        }
+        Scheduler.rescheduleAll(context)
+        reconcile()
+    }
+
+    fun deleteQueue(name: String) {
+        val q = _queues.value.firstOrNull { it.name == name } ?: return
+        if (q.builtin) return
+        if (q.running) stopQueue(name, sound = false)
+        updateQueues { list -> list.filter { it.name != name } }
+        moveToQueue(synchronized(lock) { meta.filter { it.value.queue == name }.keys.toList() }, null)
+        Scheduler.rescheduleAll(context)
+    }
+
+    private fun updateQueues(f: (List<QueueDef>) -> List<QueueDef>) {
+        synchronized(lock) {
+            _queues.value = f(_queues.value)
+            prefs.edit().putString("queues", JSONArray().apply { _queues.value.forEach { put(it.toJson()) } }.toString()).apply()
+        }
+    }
+
+    /** Marks the next members of each running queue wanted, up to its files-at-once. */
+    private fun pumpQueues() {
+        val running = _queues.value.filter { it.running }
+        if (running.isEmpty()) return
+        val finished = ArrayList<QueueDef>()
+        synchronized(lock) {
+            val states = _items.value.associate { it.id to it.state }
+            for (q in running) {
+                val members = meta.entries.filter { it.value.queue == q.name }.sortedBy { it.value.queueOrder }
+                val remaining = members.filter { (id, m) -> states[id] != JobState.COMPLETED && !m.queueGaveUp && saving.none { it == id } }
+                if (remaining.isEmpty() && members.none { it.key in saving }) {
+                    finished += q
+                    continue
+                }
+                var active = remaining.count { it.key in wanted }
+                for ((id, m) in remaining) {
+                    if (active >= q.filesAtOnce) break
+                    if (id !in wanted) {
+                        wanted += id
+                        meta[id] = m.copy(lastTryAt = System.currentTimeMillis())
+                        active++
+                    }
+                }
+            }
+            persistLocked()
+        }
+        finished.forEach { finishQueue(it) }
+    }
+
+    private fun finishQueue(q: QueueDef) {
+        updateQueues { list -> list.map { if (it.name == q.name) it.copy(running = false) else it } }
+        AppLog.i("queue \"${q.name}\" finished")
+        when (q.schedule.whenDone) {
+            WhenDone.NOTHING -> Unit
+            WhenDone.NOTIFY -> Notifications.showQueueDone(context, q.name)
+            WhenDone.NOTIFY_SOUND -> {
+                Notifications.showQueueDone(context, q.name)
+                Sounds.play(context, _settings.value, SoundEvent.QUEUE_STOP)
+            }
+            WhenDone.STOP_SERVICE -> if (!hasPendingWork()) DownloadService.stop(context)
+        }
+    }
+
+    // ---- settings -------------------------------------------------------------
+
+    fun updateSettings(newSettings: AppSettings) {
+        val old = _settings.value
+        _settings.value = newSettings
+        prefs.edit().putString("settings", newSettings.toJson().toString()).apply()
+        if (old.maxDownloads != newSettings.maxDownloads) call { HydraNative.setMaxJobs(engine, newSettings.maxDownloads) }
+        if (old.effectiveSpeedLimit() != newSettings.effectiveSpeedLimit()) {
+            call { HydraNative.setMaxBytesPerSecond(engine, newSettings.effectiveSpeedLimit()) }
+            AppLog.i("speed limit: ${if (newSettings.speedLimitOn) formatBytes(newSettings.speedLimitBps) + "/s" else "off"}")
+        }
+        if (old.logLevel != newSettings.logLevel) call { HydraNative.setLogLevel(engine, newSettings.logLevel) }
+        if (old.quotaOn != newSettings.quotaOn || old.quotaMb != newSettings.quotaMb || old.quotaHours != newSettings.quotaHours) {
+            quotaBlocked = quotaExceeded()
+        }
+        reconcile()
+    }
+
+    fun setSpeedLimit(on: Boolean, bps: Long = _settings.value.speedLimitBps) =
+        updateSettings(_settings.value.copy(speedLimitOn = on, speedLimitBps = bps.coerceAtLeast(1024)))
+
+    private fun loadSettings(): AppSettings {
+        val json = prefs.getString("settings", null)
+        if (json != null) return runCatching { AppSettings.fromJson(JSONObject(json)) }.getOrDefault(AppSettings())
+        // M1 stored two keys.
+        return AppSettings(wifiOnly = prefs.getBoolean("wifi_only", false), maxDownloads = prefs.getInt("max_downloads", 3))
+    }
+
+    private fun loadQueues(): List<QueueDef> {
+        val json = prefs.getString("queues", null) ?: return QueueDef.defaults
+        val list = runCatching { JSONArray(json).let { a -> (0 until a.length()).map { QueueDef.fromJson(a.getJSONObject(it)) } } }.getOrNull()
+        return if (list.isNullOrEmpty()) QueueDef.defaults else list
+    }
+
+    // ---- import / export -------------------------------------------------------
+
+    /** Settings and queues as JSON, passwords left out (desktop: File > Export settings). */
+    fun exportSettings(): String = JSONObject()
+        .put("format", "hydrang-settings").put("version", 1)
+        .put("settings", _settings.value.toJson(secrets = false))
+        .put("queues", JSONArray().apply { _queues.value.forEach { put(it.copy(running = false).toJson()) } })
+        .toString(2)
+
+    fun importSettings(text: String): String? = runCatching {
+        val o = JSONObject(text)
+        require(o.optString("format") == "hydrang-settings") { "Not a HydraNG settings file" }
+        o.optJSONObject("settings")?.let { updateSettings(AppSettings.fromJson(it, _settings.value)) }
+        o.optJSONArray("queues")?.let { a ->
+            val imported = (0 until a.length()).map { QueueDef.fromJson(a.getJSONObject(it)) }
+            updateQueues { current -> imported.map { q -> q.copy(running = current.firstOrNull { it.name == q.name }?.running ?: false) } }
+            Scheduler.rescheduleAll(context)
+        }
+        AppLog.i("settings imported")
+        null
+    }.getOrElse { it.message ?: "Import failed" }
+
+    /** One URL per line (desktop: Tasks > Export download URLs). */
+    fun exportUrls(): String = _items.value.sortedBy { it.meta.addedAt }.joinToString("\n") { it.url } + "\n"
+
+    /** The download list with its metadata (no passwords). */
+    fun exportList(): String = JSONObject()
+        .put("format", "hydrang-downloads").put("version", 1)
+        .put("downloads", JSONArray().apply {
+            _items.value.sortedBy { it.meta.addedAt }.forEach { i ->
+                put(
+                    JSONObject().put("url", i.url).put("mirrors", JSONArray(i.meta.mirrors)).put("fileName", i.fileName)
+                        .put("category", i.category).put("queue", i.queue ?: JSONObject.NULL)
+                        .put("description", i.meta.description).put("referer", i.meta.referer)
+                        .put("checksumAlgo", i.meta.checksumAlgo).put("checksumHex", i.meta.checksumHex)
+                        .put("finished", i.isFinished),
+                )
+            }
+        }).toString(2)
+
+    /** Imports a list exported by [exportList] (unfinished entries are added, not started). Returns a summary. */
+    fun importList(text: String): String = runCatching {
+        val o = JSONObject(text)
+        require(o.optString("format") == "hydrang-downloads") { "Not a HydraNG download list" }
+        val a = o.getJSONArray("downloads")
+        var added = 0
+        for (k in 0 until a.length()) {
+            val d = a.getJSONObject(k)
+            if (d.optBoolean("finished")) continue
+            val mirrors = d.optJSONArray("mirrors")?.let { m -> (0 until m.length()).map { m.optString(it) } } ?: emptyList()
+            val r = add(
+                AddRequest(
+                    urls = listOf(d.optString("url")) + mirrors, fileName = d.optString("fileName"),
+                    category = d.optString("category").ifBlank { null }, queue = if (d.isNull("queue")) null else d.optString("queue"),
+                    startNow = false, description = d.optString("description"), referer = d.optString("referer"),
+                    checksumAlgo = runCatching { ChecksumAlgo.valueOf(d.optString("checksumAlgo")) }.getOrDefault(ChecksumAlgo.NONE),
+                    checksumHex = d.optString("checksumHex"), duplicate = DuplicateAction.SKIP,
+                ),
+            )
+            if (r is AddResult.Added) added++
+        }
+        "Imported $added download(s)"
+    }.getOrElse { it.message ?: "Import failed" }
+
+    // ---- misc -------------------------------------------------------------------
 
     fun clearError() {
         _errors.value = null
     }
 
+    fun reportError(message: String) {
+        _errors.value = message
+        AppLog.w(message)
+    }
+
     /** True while any wanted job still has work to do (the service stays up). */
     fun hasPendingWork(): Boolean = synchronized(lock) {
         val states = _items.value.associate { it.id to it.state }
-        wanted.any { id -> states[id]?.let { it != JobState.COMPLETED } ?: false } || saving.isNotEmpty()
+        wanted.any { id -> states[id]?.let { it != JobState.COMPLETED } ?: false } || saving.isNotEmpty() ||
+            _queues.value.any { it.running }
     }
+
+    fun pendingCount(): Int = _items.value.count { it.wanted && !it.isFinished }
 
     /** Called when the process may be about to die (service stop, timeout). */
     fun snapshotNow() {
@@ -263,10 +762,11 @@ class DownloadManager private constructor(private val context: Context) {
 
     // ---- the reconcile loop -------------------------------------------
 
-    private fun networkAllowed(): Boolean = online && (!_settings.value.wifiOnly || !metered)
+    private fun networkAllowed(): Boolean = online && (!_settings.value.wifiOnly || !metered) && !quotaBlocked
 
-    /** Brings every wanted job in line with what the network and settings allow. */
+    /** Brings every wanted job in line with queues, the network and the settings. */
     fun reconcile() {
+        pumpQueues()
         val allowed = networkAllowed()
         val now = System.currentTimeMillis()
         val wantedNow = synchronized(lock) { wanted.toSet() }
@@ -288,20 +788,38 @@ class DownloadManager private constructor(private val context: Context) {
         refresh()
     }
 
+    private fun retryBudget(id: Long): Int {
+        val q = synchronized(lock) { meta[id]?.queue }?.let { name -> _queues.value.firstOrNull { it.name == name && it.running } }
+        return if (q != null && q.schedule.retriesEnabled) q.schedule.retries else _settings.value.maxRetries
+    }
+
     private fun onFailed(id: Long, httpStatus: Int) {
         val permanent = httpStatus in 400..499 && httpStatus != 408 && httpStatus != 429
+        val budget = retryBudget(id)
+        var gaveUp = false
         synchronized(lock) {
             if (id !in wanted) return
             val n = (retries[id] ?: 0) + 1
-            if (permanent || n > MAX_AUTO_RETRIES) {
+            if (permanent || n > budget) {
                 wanted -= id
                 retries -= id
                 retryAt -= id
+                meta[id]?.let { if (it.queue != null) meta[id] = it.copy(queueGaveUp = true) }
                 persistLocked()
-                return
+                gaveUp = true
+            } else {
+                retries[id] = n
+                retryAt[id] = System.currentTimeMillis() + minOf(60_000L, 2_000L shl n)
             }
-            retries[id] = n
-            retryAt[id] = System.currentTimeMillis() + minOf(60_000L, 2_000L shl n)
+        }
+        val item = _items.value.firstOrNull { it.id == id }
+        if (gaveUp) {
+            AppLog.e("${item?.fileName ?: id} failed${if (httpStatus != 0) " (HTTP $httpStatus)" else ""}: ${item?.errorMessage ?: ""}")
+            Sounds.play(context, _settings.value, SoundEvent.FAILED)
+            if (_settings.value.notifyFailed) Notifications.showFailed(context, id, item?.fileName ?: "Download")
+            scope.launch { reconcile() }
+        } else {
+            AppLog.w("${item?.fileName ?: id} interrupted, will retry")
         }
     }
 
@@ -309,50 +827,68 @@ class DownloadManager private constructor(private val context: Context) {
         synchronized(lock) {
             retries -= id
             retryAt -= id
-            if (id in saved || id in saving) return
+            if (meta[id]?.savedUri != null || id in saving) return
             saving += id
         }
         snapshotSoon()
-        scope.launch { saveToDownloads(id) }
+        scope.launch { saveToDestination(id) }
     }
 
-    // ---- moving finished files to Downloads/HydraNG --------------------
+    // ---- moving finished files out of app storage --------------------
 
-    private fun saveToDownloads(id: Long) {
+    private fun saveToDestination(id: Long) {
         val strings = runCatching { HydraNative.jobStrings(engine, id) }.getOrNull()
         var uri: String? = null
         var name = "download"
         var existed = false
+        val s = _settings.value
+        val category = synchronized(lock) { meta[id]?.category } ?: Categories.GENERAL
         if (strings != null) {
             val src = File(strings[1])
             name = src.name
             existed = src.exists()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && src.exists()) {
-                uri = runCatching { copyToMediaStore(src) }
-                    .onFailure { Log.w(TAG, "save to Downloads failed", it) }
-                    .getOrNull()
+            if (src.exists()) {
+                if (s.saveTreeUri.isNotBlank()) {
+                    uri = runCatching { copyToTree(src, Uri.parse(s.saveTreeUri), if (s.categoryFolders) category else null) }
+                        .onFailure { AppLog.w("save to the chosen folder failed: ${it.message}") }
+                        .getOrNull()
+                }
+                if (uri == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    uri = runCatching { copyToMediaStore(src, if (s.categoryFolders) category else null) }
+                        .onFailure { AppLog.w("save to Downloads failed: ${it.message}") }
+                        .getOrNull()
+                }
                 if (uri != null) src.delete()
             }
         }
         synchronized(lock) {
             saving -= id
             // Below Android 10 (or if the copy failed) the file stays in app storage.
-            saved[id] = uri ?: ""
+            meta[id]?.let { meta[id] = it.copy(savedUri = uri ?: "") }
             wanted -= id
             persistLocked()
         }
         refresh()
         val first = synchronized(lock) { notifiedDone.add(id) }
-        if (first && existed) Notifications.showCompleted(context, id, name)
+        if (first && existed) {
+            AppLog.i("finished $name")
+            Sounds.play(context, s, SoundEvent.COMPLETE)
+            if (s.notifyComplete) Notifications.showCompleted(context, id, name, uri)
+        }
+        if (s.removeCompleted) remove(id, deleteFile = false)
+        reconcile()
     }
 
-    private fun copyToMediaStore(src: File): String {
+    private fun mimeFor(name: String): String =
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
+
+    private fun copyToMediaStore(src: File, subfolder: String?): String {
         val resolver = context.contentResolver
-        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(src.extension.lowercase()) ?: "application/octet-stream"
+        val rel = Environment.DIRECTORY_DOWNLOADS + "/HydraNG" + (subfolder?.let { "/" + sanitize(it) } ?: "")
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, src.name)
-            put(MediaStore.MediaColumns.MIME_TYPE, mime)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/HydraNG")
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeFor(src.name))
+            put(MediaStore.MediaColumns.RELATIVE_PATH, rel)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
@@ -365,6 +901,46 @@ class DownloadManager private constructor(private val context: Context) {
             throw t
         }
         return uri.toString()
+    }
+
+    /** Copies into a folder the user picked with the system folder picker (SAF). */
+    private fun copyToTree(src: File, tree: Uri, subfolder: String?): String {
+        val resolver = context.contentResolver
+        var parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        if (subfolder != null) parent = findOrCreateDir(tree, parent, sanitize(subfolder))
+        val doc = DocumentsContract.createDocument(resolver, parent, mimeFor(src.name), src.name)
+            ?: error("The folder refused the file")
+        try {
+            resolver.openOutputStream(doc)!!.use { out -> src.inputStream().use { it.copyTo(out, 1 shl 20) } }
+        } catch (t: Throwable) {
+            runCatching { DocumentsContract.deleteDocument(resolver, doc) }
+            throw t
+        }
+        return doc.toString()
+    }
+
+    private fun findOrCreateDir(tree: Uri, parent: Uri, name: String): Uri {
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getDocumentId(parent))
+        context.contentResolver.query(
+            children,
+            arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE),
+            null, null, null,
+        )?.use { c ->
+            while (c.moveToNext()) {
+                if (c.getString(1) == name && c.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    return DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0))
+                }
+            }
+        }
+        return DocumentsContract.createDocument(context.contentResolver, parent, DocumentsContract.Document.MIME_TYPE_DIR, name) ?: parent
+    }
+
+    private fun deleteContent(uri: String) {
+        if (uri.isBlank()) return
+        runCatching {
+            val u = Uri.parse(uri)
+            if (uri.contains("/tree/")) DocumentsContract.deleteDocument(context.contentResolver, u) else context.contentResolver.delete(u, null, null)
+        }
     }
 
     // ---- engine events and list refresh --------------------------------
@@ -404,17 +980,63 @@ class DownloadManager private constructor(private val context: Context) {
             while (isActive) {
                 delay(1_000)
                 ticks++
+                runCatching { AppLog.addEngine(HydraNative.drainLogs()) }
                 val active = _items.value.any { it.state.isActive }
                 if (active) refresh()
+                accountQuota()
                 // Retry timers and the periodic range-map snapshot.
                 if (ticks % 5 == 0) {
                     val due = synchronized(lock) { retryAt.values.any { it <= System.currentTimeMillis() } }
-                    if (due) reconcile()
+                    if (due || _queues.value.any { it.running }) reconcile()
                 }
                 if (active && ticks % 15 == 0) snapshotNow()
             }
         }
     }
+
+    // ---- download quota (desktop Options > Quota) ----------------------------
+
+    private fun quotaExceeded(): Boolean {
+        val s = _settings.value
+        if (!s.quotaOn) return false
+        val start = prefs.getLong("quota_start", 0)
+        if (start == 0L || System.currentTimeMillis() - start > s.quotaHours * 3_600_000) return false
+        return prefs.getLong("quota_used", 0) >= s.quotaMb * 1024 * 1024
+    }
+
+    private fun accountQuota() {
+        val total = _items.value.sumOf { it.downloaded }
+        val delta = if (lastTotalBytes < 0) 0 else (total - lastTotalBytes).coerceAtLeast(0)
+        lastTotalBytes = total
+        val s = _settings.value
+        if (!s.quotaOn) {
+            if (quotaBlocked) {
+                quotaBlocked = false
+                reconcile()
+            }
+            return
+        }
+        val now = System.currentTimeMillis()
+        var start = prefs.getLong("quota_start", 0)
+        var used = prefs.getLong("quota_used", 0)
+        if (start != 0L && now - start > s.quotaHours * 3_600_000) {
+            start = 0
+            used = 0
+        }
+        if (delta > 0) {
+            if (start == 0L) start = now
+            used += delta
+        }
+        prefs.edit().putLong("quota_start", start).putLong("quota_used", used).apply()
+        val blocked = start != 0L && used >= s.quotaMb * 1024 * 1024
+        if (blocked != quotaBlocked) {
+            quotaBlocked = blocked
+            AppLog.i(if (blocked) "download quota reached; downloads wait for the next period" else "download quota period renewed")
+            reconcile()
+        }
+    }
+
+    fun quotaUsage(): Pair<Long, Long> = prefs.getLong("quota_used", 0) to prefs.getLong("quota_start", 0)
 
     private fun snapshotSoon() {
         scope.launch { snapshotNow() }
@@ -434,8 +1056,9 @@ class DownloadManager private constructor(private val context: Context) {
                 val n = HydraNative.jobNumbers(engine, id)
                 val s = HydraNative.jobStrings(engine, id)
                 val state = JobState.from(n[0].toInt())
+                fun at(i: Int) = if (n.size > i) n[i] else 0L
                 synchronized(lock) {
-                    val savedUri = saved[id]
+                    val m = meta[id] ?: JobMeta()
                     DownloadItem(
                         id = id,
                         url = s[0],
@@ -449,14 +1072,24 @@ class DownloadManager private constructor(private val context: Context) {
                         etaSeconds = n[5],
                         connections = n[6],
                         createdAtMs = n[7],
+                        finishedAtMs = at(8),
+                        startedAtMs = at(9),
+                        averageBps = at(10),
+                        activeSources = at(11),
+                        completedRanges = at(12),
+                        totalRanges = at(13),
+                        retryCount = at(14),
+                        stallCount = at(15),
                         wanted = id in wanted,
                         waitingForNetwork = id in wanted && !allowed && !state.isTerminal,
-                        savedUri = savedUri?.ifBlank { null },
+                        savedUri = m.savedUri?.ifBlank { null },
                         saving = id in saving,
+                        meta = m,
+                        blockedByQuota = quotaBlocked && id in wanted && !state.isTerminal,
                     )
                 }
             }.getOrNull()
-        }.sortedByDescending { item -> item.createdAtMs }
+        }.sortedByDescending { item -> item.meta.addedAt }
         _items.value = list
         Notifications.updateProgress(context, list)
     }
@@ -481,6 +1114,7 @@ class DownloadManager private constructor(private val context: Context) {
                     // Wi-Fi <-> mobile handover: sockets on the old network are
                     // dead. Pause running jobs; the PAUSED event resumes them on
                     // the new network from their range maps.
+                    AppLog.i("network changed; rebinding running downloads")
                     kickRunning()
                 }
                 scope.launch { reconcile() }
@@ -490,6 +1124,7 @@ class DownloadManager private constructor(private val context: Context) {
                 if (network == currentNetwork) {
                     online = false
                     currentNetwork = null
+                    AppLog.i("network lost; downloads wait for it to return")
                 }
                 scope.launch {
                     synchronized(lock) { retries.clear() }
@@ -515,11 +1150,30 @@ class DownloadManager private constructor(private val context: Context) {
         }
     }
 
+    private fun loadMeta() {
+        runCatching {
+            if (!metaFile.exists()) return
+            val o = JSONObject(metaFile.readText())
+            synchronized(lock) {
+                o.keys().forEach { k -> k.toLongOrNull()?.let { meta[it] = JobMeta.fromJson(o.getJSONObject(k)) } }
+            }
+        }.onFailure { Log.w(TAG, "metadata unreadable", it) }
+    }
+
     private fun persistLocked() {
-        prefs.edit()
-            .putStringSet("wanted", wanted.map { it.toString() }.toSet())
-            .putStringSet("saved", saved.map { (k, v) -> "$k|$v" }.toSet())
-            .apply()
+        prefs.edit().putStringSet("wanted", wanted.map { it.toString() }.toSet()).apply()
+        val o = JSONObject()
+        meta.forEach { (id, m) -> o.put(id.toString(), m.toJson()) }
+        val text = o.toString()
+        scope.launch {
+            synchronized(metaFile) {
+                runCatching {
+                    val tmp = File(metaFile.parentFile, metaFile.name + ".tmp")
+                    tmp.writeText(text)
+                    tmp.renameTo(metaFile)
+                }
+            }
+        }
     }
 
     private fun fileNameFromUrl(url: String): String {
@@ -529,6 +1183,8 @@ class DownloadManager private constructor(private val context: Context) {
         return decoded.ifBlank { "download.bin" }
     }
 
+    fun suggestedName(url: String): String = sanitize(fileNameFromUrl(url.trim()))
+
     private fun sanitize(name: String): String =
         name.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_").trim().take(150).ifBlank { "download.bin" }
 
@@ -536,16 +1192,13 @@ class DownloadManager private constructor(private val context: Context) {
         val base = name.substringBeforeLast('.', name)
         val ext = if (name.contains('.')) "." + name.substringAfterLast('.') else ""
         val taken = _items.value.map { it.outputPath }.toSet()
+        val takenNames = _items.value.map { it.fileName.lowercase() }.toSet()
         var candidate = File(workDir, name)
         var i = 1
-        while (candidate.exists() || candidate.absolutePath in taken) {
+        while (candidate.exists() || candidate.absolutePath in taken || candidate.name.lowercase() in takenNames) {
             candidate = File(workDir, "$base ($i)$ext")
             i++
         }
         return candidate
-    }
-
-    fun reportError(message: String) {
-        _errors.value = message
     }
 }

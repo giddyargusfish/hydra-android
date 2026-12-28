@@ -10,3 +10,4 @@ app/src/main/jniLibs/
 *.keystore
 *.p12
 keystore.properties
+.kotlin/

@@ -8,27 +8,35 @@
 //! is wrapped in `catch_unwind`, because a Rust panic must never unwind into
 //! the JVM.
 //!
-//! M1 scope: an engine with durable state (snapshot/restore), the job
-//! lifecycle (create, start, pause, resume, cancel, remove), job snapshots for
-//! the list UI, the event queue (hydra_event_wait) and the concurrency limit.
+//! Scope: an engine with durable state (snapshot/restore), the job lifecycle
+//! (create, start, pause, resume, cancel, remove), job snapshots for the list
+//! UI, the event queue (hydra_event_wait), the concurrency limit, rate limits
+//! (engine-wide and per job), jobs with mirrors / proxy / checksum /
+//! credentials / headers / connection count, per-source statistics, and an
+//! in-memory ring buffer fed by the engine's log callback (the log viewer).
 
-use std::ffi::{CStr, CString};
+use std::collections::VecDeque;
+use std::ffi::{c_void, CStr, CString};
 use std::mem::MaybeUninit;
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Mutex;
 
 use hydra::{
-    hydra_cancel_mode_t, hydra_engine_config_init, hydra_engine_config_t, hydra_engine_create,
-    hydra_engine_destroy, hydra_engine_list_jobs, hydra_engine_restore, hydra_engine_set_max_jobs,
-    hydra_engine_shutdown, hydra_engine_snapshot, hydra_engine_t, hydra_error_code_t,
-    hydra_error_free, hydra_error_name, hydra_error_t, hydra_event_t, hydra_event_wait,
-    hydra_event_wake, hydra_ffi_version_string, hydra_job_cancel, hydra_job_config_init,
-    hydra_job_config_t, hydra_job_create, hydra_job_get_snapshot, hydra_job_id_array_free,
-    hydra_job_id_array_t, hydra_job_id_t, hydra_job_pause, hydra_job_remove, hydra_job_resume,
-    hydra_job_snapshot_free, hydra_job_snapshot_t, hydra_job_start, hydra_last_error,
-    hydra_progress_t, hydra_string_t,
+    hydra_cancel_mode_t, hydra_checksum_t, hydra_engine_config_init, hydra_engine_config_t,
+    hydra_engine_create, hydra_engine_destroy, hydra_engine_list_jobs, hydra_engine_restore,
+    hydra_engine_set_log_callback, hydra_engine_set_max_bytes_per_second,
+    hydra_engine_set_max_jobs, hydra_engine_shutdown, hydra_engine_snapshot, hydra_engine_t,
+    hydra_error_code_t, hydra_error_free, hydra_error_name, hydra_error_t, hydra_event_t,
+    hydra_event_wait, hydra_event_wake, hydra_ffi_version_string, hydra_header_t, hydra_job_cancel,
+    hydra_job_config_init, hydra_job_config_t, hydra_job_create, hydra_job_get_snapshot,
+    hydra_job_get_sources, hydra_job_id_array_free, hydra_job_id_array_t, hydra_job_id_t,
+    hydra_job_pause, hydra_job_remove, hydra_job_resume, hydra_job_set_credentials,
+    hydra_job_set_max_bytes_per_second, hydra_job_set_output_path, hydra_job_snapshot_free,
+    hydra_job_snapshot_t, hydra_job_start, hydra_last_error, hydra_progress_t,
+    hydra_proxy_config_t, hydra_source_array_free, hydra_source_array_t, hydra_string_t,
 };
-use jni::objects::{JClass, JObject, JString};
+use jni::objects::{JClass, JLongArray, JObject, JObjectArray, JString};
 use jni::sys::{jboolean, jint, jlong, jlongArray, jobjectArray, jstring};
 use jni::JNIEnv;
 
@@ -194,16 +202,21 @@ pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_version
     })
 }
 
-/// `HydraNative.engineCreate(userAgent: String, statePath: String): Long`
+/// `HydraNative.engineCreate(userAgent: String, statePath: String,
+/// maxConnections: Int, maxBytesPerSecond: Long): Long`
 ///
 /// `statePath` is where hydra keeps every job's range map, so a download can
-/// continue after the process dies.
+/// continue after the process dies. `maxConnections` is the per-job ceiling
+/// (0 keeps the engine default of 8); `maxBytesPerSecond` the engine-wide
+/// rate limit (0 = unlimited).
 #[no_mangle]
 pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_engineCreate<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     user_agent: JString<'local>,
     state_path: JString<'local>,
+    max_connections: jint,
+    max_bytes_per_second: jlong,
 ) -> jlong {
     guard(&mut env, 0, |env| {
         let ua = jstring_to_cstring(env, &user_agent)?;
@@ -220,6 +233,10 @@ pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_engineC
         let mut cfg = unsafe { cfg.assume_init() };
         cfg.user_agent = ua.as_ptr();
         cfg.state_path = state.as_ptr();
+        if max_connections > 0 {
+            cfg.max_connections = max_connections as u32;
+        }
+        cfg.max_bytes_per_second = max_bytes_per_second.max(0) as u64;
         // SAFETY: cfg initialised by the library; strings outlive the call.
         let engine = unsafe { hydra_engine_create(&cfg) };
         if engine.is_null() {
@@ -403,7 +420,9 @@ pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_jobCanc
 /// `HydraNative.jobNumbers(engine: Long, job: Long): LongArray`
 ///
 /// `[state, errorCode, bytesDownloaded, totalBytes, bytesPerSecond,
-/// etaSeconds, activeConnections, createdAtMs, finishedAtMs]`
+/// etaSeconds, activeConnections, createdAtMs, finishedAtMs, startedAtMs,
+/// averageBytesPerSecond, activeSources, completedRanges, totalRanges,
+/// retryCount, stallCount]`
 #[no_mangle]
 pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_jobNumbers<'local>(
     mut env: JNIEnv<'local>,
@@ -424,6 +443,13 @@ pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_jobNumb
             p[4],
             s.0.created_at_ms as jlong,
             s.0.finished_at_ms as jlong,
+            s.0.started_at_ms as jlong,
+            s.0.progress.average_bytes_per_second as jlong,
+            s.0.progress.active_sources as jlong,
+            s.0.progress.completed_ranges as jlong,
+            s.0.progress.total_ranges as jlong,
+            s.0.progress.retry_count as jlong,
+            s.0.progress.stall_count as jlong,
         ];
         long_array(env, &values)
     })
@@ -513,5 +539,356 @@ pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_eventWa
         let e = engine_ptr(engine)?;
         // SAFETY: valid engine.
         check(unsafe { hydra_event_wake(e) })
+    })
+}
+
+fn opt_cstring(env: &mut JNIEnv, s: &JString) -> BridgeResult<Option<CString>> {
+    if s.is_null() {
+        return Ok(None);
+    }
+    let c = jstring_to_cstring(env, s)?;
+    if c.as_bytes().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(c))
+    }
+}
+
+fn opt_ptr(c: &Option<CString>) -> *const c_char {
+    c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr())
+}
+
+fn string_array(env: &mut JNIEnv, arr: &JObjectArray) -> BridgeResult<Vec<Option<CString>>> {
+    if arr.is_null() {
+        return Ok(Vec::new());
+    }
+    let n = env.get_array_length(arr).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let o = env
+            .get_object_array_element(arr, i)
+            .map_err(|e| e.to_string())?;
+        let js = JString::from(o);
+        out.push(opt_cstring(env, &js)?);
+    }
+    Ok(out)
+}
+
+fn hex_bytes(s: &str) -> BridgeResult<Vec<u8>> {
+    let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if s.len() % 2 != 0 || !s.is_ascii() {
+        return Err("checksum is not a hex digest".into());
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| "checksum is not hex".to_string())
+        })
+        .collect()
+}
+
+/// `HydraNative.createJobEx(engine, urls, outputPath, numbers, strings, headers): Long`
+///
+/// `urls`: the main URL first, then mirrors. `numbers`: `[maxConnections,
+/// maxRetries, priority, maxBytesPerSecond, checksumAlgorithm, proxyKind,
+/// proxyPort, autoStart]`. `strings`: `[checksumHex, proxyHost, proxyUser,
+/// proxyPassword, username, password]` (null or empty = unset). `headers`:
+/// flattened `[name0, value0, name1, value1, ...]`.
+#[no_mangle]
+pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_createJobEx<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    engine: jlong,
+    urls: JObjectArray<'local>,
+    output_path: JString<'local>,
+    numbers: JLongArray<'local>,
+    strings: JObjectArray<'local>,
+    headers: JObjectArray<'local>,
+) -> jlong {
+    guard(&mut env, 0, |env| {
+        let e = engine_ptr(engine)?;
+        let url_strings: Vec<CString> = string_array(env, &urls)?.into_iter().flatten().collect();
+        if url_strings.is_empty() {
+            return Err("no URL given".into());
+        }
+        let url_ptrs: Vec<*const c_char> = url_strings.iter().map(|u| u.as_ptr()).collect();
+        let out = jstring_to_cstring(env, &output_path)?;
+
+        let mut nums = [0 as jlong; 8];
+        if !numbers.is_null() {
+            let len = env.get_array_length(&numbers).map_err(|e| e.to_string())? as usize;
+            let take = len.min(nums.len());
+            env.get_long_array_region(&numbers, 0, &mut nums[..take])
+                .map_err(|e| e.to_string())?;
+        }
+        let mut strs = string_array(env, &strings)?;
+        strs.resize_with(6, || None);
+        let header_strs = string_array(env, &headers)?;
+
+        let digest = match &strs[0] {
+            Some(h) if nums[4] != 0 => hex_bytes(&h.to_string_lossy())?,
+            _ => Vec::new(),
+        };
+        let header_pairs: Vec<hydra_header_t> = header_strs
+            .chunks(2)
+            .filter_map(|c| match c {
+                [Some(n), Some(v)] => Some(hydra_header_t {
+                    name: n.as_ptr(),
+                    value: v.as_ptr(),
+                }),
+                _ => None,
+            })
+            .collect();
+        let proxy = hydra_proxy_config_t {
+            kind: nums[5].max(0) as u32,
+            port: nums[6].clamp(0, 65535) as u16,
+            reserved: [0; 2],
+            host: opt_ptr(&strs[1]),
+            username: opt_ptr(&strs[2]),
+            password: opt_ptr(&strs[3]),
+        };
+
+        let mut cfg = MaybeUninit::<hydra_job_config_t>::zeroed();
+        // SAFETY: `cfg` has size_of::<hydra_job_config_t>() writable bytes.
+        check(unsafe {
+            hydra_job_config_init(
+                cfg.as_mut_ptr(),
+                std::mem::size_of::<hydra_job_config_t>() as u32,
+            )
+        })?;
+        // SAFETY: fully initialised by hydra_job_config_init.
+        let mut cfg = unsafe { cfg.assume_init() };
+        cfg.urls = url_ptrs.as_ptr();
+        cfg.url_count = url_ptrs.len();
+        cfg.output_path = out.as_ptr();
+        cfg.max_connections = nums[0].max(0) as u32;
+        cfg.max_retries = nums[1].max(0) as u32;
+        cfg.priority = nums[2].clamp(0, 2) as u32;
+        cfg.max_bytes_per_second = nums[3].max(0) as u64;
+        if !digest.is_empty() {
+            cfg.checksum = hydra_checksum_t {
+                algorithm: nums[4] as u32,
+                reserved: 0,
+                digest: digest.as_ptr(),
+                digest_len: digest.len(),
+            };
+        }
+        if proxy.kind != 0 && !proxy.host.is_null() {
+            cfg.proxy = &proxy;
+        }
+        cfg.username = opt_ptr(&strs[4]);
+        cfg.password = opt_ptr(&strs[5]);
+        if !header_pairs.is_empty() {
+            cfg.headers = header_pairs.as_ptr();
+            cfg.header_count = header_pairs.len();
+        }
+        cfg.resume = 1;
+        cfg.auto_start = u8::from(nums[7] != 0);
+
+        let mut id: hydra_job_id_t = 0;
+        // SAFETY: valid engine; cfg initialised; every pointer outlives the call.
+        check(unsafe { hydra_job_create(e, &cfg, &mut id) })?;
+        Ok(id as jlong)
+    })
+}
+
+/// `HydraNative.setMaxBytesPerSecond(engine: Long, bps: Long)` — 0 = unlimited.
+#[no_mangle]
+pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_setMaxBytesPerSecond<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    engine: jlong,
+    bps: jlong,
+) {
+    guard(&mut env, (), |_| {
+        let e = engine_ptr(engine)?;
+        // SAFETY: valid engine.
+        check(unsafe { hydra_engine_set_max_bytes_per_second(e, bps.max(0) as u64) })
+    })
+}
+
+/// `HydraNative.jobSetMaxBytesPerSecond(engine: Long, job: Long, bps: Long)`
+#[no_mangle]
+pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_jobSetMaxBytesPerSecond<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    engine: jlong,
+    job: jlong,
+    bps: jlong,
+) {
+    guard(&mut env, (), |_| {
+        let e = engine_ptr(engine)?;
+        // SAFETY: valid engine.
+        check(unsafe {
+            hydra_job_set_max_bytes_per_second(e, job as hydra_job_id_t, bps.max(0) as u64)
+        })
+    })
+}
+
+/// `HydraNative.jobSetCredentials(engine: Long, job: Long, user: String?, password: String?)`
+#[no_mangle]
+pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_jobSetCredentials<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    engine: jlong,
+    job: jlong,
+    user: JString<'local>,
+    password: JString<'local>,
+) {
+    guard(&mut env, (), |env| {
+        let e = engine_ptr(engine)?;
+        let u = opt_cstring(env, &user)?;
+        let p = opt_cstring(env, &password)?;
+        // SAFETY: valid engine; strings outlive the call.
+        check(unsafe {
+            hydra_job_set_credentials(e, job as hydra_job_id_t, opt_ptr(&u), opt_ptr(&p))
+        })
+    })
+}
+
+/// `HydraNative.jobSetOutputPath(engine: Long, job: Long, path: String)` — only
+/// while the job is not running.
+#[no_mangle]
+pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_jobSetOutputPath<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    engine: jlong,
+    job: jlong,
+    path: JString<'local>,
+) {
+    guard(&mut env, (), |env| {
+        let e = engine_ptr(engine)?;
+        let p = jstring_to_cstring(env, &path)?;
+        // SAFETY: valid engine; string outlives the call.
+        check(unsafe { hydra_job_set_output_path(e, job as hydra_job_id_t, p.as_ptr()) })
+    })
+}
+
+fn new_string_array(env: &mut JNIEnv, values: &[String]) -> BridgeResult<jobjectArray> {
+    let arr = env
+        .new_object_array(values.len() as i32, "java/lang/String", JObject::null())
+        .map_err(|e| e.to_string())?;
+    for (i, v) in values.iter().enumerate() {
+        let js = env.new_string(v).map_err(|e| e.to_string())?;
+        env.set_object_array_element(&arr, i as i32, js)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(arr.into_raw())
+}
+
+/// `HydraNative.jobSources(engine: Long, job: Long): Array<String>`
+///
+/// One line per source: `url \t bytes \t bytesPerSecond \t latencyUs \t
+/// activeConnections \t errorCount \t active(0/1)`.
+#[no_mangle]
+pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_jobSources<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    engine: jlong,
+    job: jlong,
+) -> jobjectArray {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let e = engine_ptr(engine)?;
+        let mut a = hydra_source_array_t {
+            items: std::ptr::null_mut(),
+            len: 0,
+        };
+        // SAFETY: valid engine; `a` is writable.
+        check(unsafe { hydra_job_get_sources(e, job as hydra_job_id_t, &mut a) })?;
+        let lines: Vec<String> = if a.items.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: library-owned array of `len` items.
+            unsafe { std::slice::from_raw_parts(a.items, a.len) }
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        hstr(&s.url),
+                        s.bytes_downloaded,
+                        s.bytes_per_second,
+                        s.latency_us,
+                        s.active_connections,
+                        s.error_count,
+                        s.active
+                    )
+                })
+                .collect()
+        };
+        // SAFETY: produced by hydra_job_get_sources above.
+        unsafe { hydra_source_array_free(&mut a) };
+        new_string_array(env, &lines)
+    })
+}
+
+// ---- engine log ring buffer -------------------------------------------------
+
+const LOG_CAPACITY: usize = 2_000;
+static LOGS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+unsafe extern "C" fn log_sink(level: u32, message: *const c_char, _user: *mut c_void) {
+    let _ = catch_unwind(|| {
+        let tag = match level {
+            0 => "E",
+            1 => "W",
+            2 => "I",
+            3 => "D",
+            _ => "T",
+        };
+        let msg = cstr_or(message, "");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        if let Ok(mut q) = LOGS.lock() {
+            if q.len() >= LOG_CAPACITY {
+                q.pop_front();
+            }
+            q.push_back(format!("{now}\t{tag}\t{msg}"));
+        }
+    });
+}
+
+/// `HydraNative.setLogLevel(engine: Long, level: Int)` — installs the ring
+/// buffer sink (`level` is hydra_log_level_t; -1 removes it).
+#[no_mangle]
+pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_setLogLevel<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    engine: jlong,
+    level: jint,
+) {
+    guard(&mut env, (), |_| {
+        let e = engine_ptr(engine)?;
+        let cb: hydra::hydra_log_callback = if level < 0 { None } else { Some(log_sink) };
+        // SAFETY: valid engine; log_sink is a 'static function that never
+        // calls back into the engine; user_data is unused.
+        check(unsafe {
+            hydra_engine_set_log_callback(e, cb, std::ptr::null_mut(), level.max(0) as u32)
+        })
+    })
+}
+
+/// `HydraNative.drainLogs(): Array<String>` — `epochMs \t level \t message`
+/// lines collected since the previous call.
+#[no_mangle]
+pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_drainLogs<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jobjectArray {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let lines: Vec<String> = LOGS
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        new_string_array(env, &lines)
     })
 }

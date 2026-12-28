@@ -15,8 +15,12 @@ object HydraNative {
     /** libhydra (hya-ffi) version string. */
     external fun version(): String
 
-    /** Creates an engine that persists job state (range maps) at [statePath]. */
-    external fun engineCreate(userAgent: String, statePath: String): Long
+    /**
+     * Creates an engine that persists job state (range maps) at [statePath].
+     * [maxConnections] is the per-job ceiling (0 = engine default, 8);
+     * [maxBytesPerSecond] the engine-wide rate limit (0 = unlimited).
+     */
+    external fun engineCreate(userAgent: String, statePath: String, maxConnections: Int, maxBytesPerSecond: Long): Long
 
     /** Shuts the engine down (2 s budget, running jobs are paused) and frees it. */
     external fun engineDestroy(engine: Long)
@@ -36,6 +40,42 @@ object HydraNative {
     /** Creates a resumable job (not started) writing to [outputPath]; returns its id. */
     external fun createJob(engine: Long, url: String, outputPath: String): Long
 
+    /**
+     * Creates a job with mirrors and options. [numbers] = [maxConnections,
+     * maxRetries, priority, maxBytesPerSecond, checksumAlgorithm, proxyKind,
+     * proxyPort, autoStart]; [strings] = [checksumHex, proxyHost, proxyUser,
+     * proxyPassword, username, password]; [headers] = name, value, name, value...
+     */
+    external fun createJobEx(
+        engine: Long,
+        urls: Array<String>,
+        outputPath: String,
+        numbers: LongArray,
+        strings: Array<String?>,
+        headers: Array<String>,
+    ): Long
+
+    /** Engine-wide rate limit in bytes/s, applied at once (0 = unlimited). */
+    external fun setMaxBytesPerSecond(engine: Long, bps: Long)
+
+    /** Per-job rate limit in bytes/s (0 = unlimited). */
+    external fun jobSetMaxBytesPerSecond(engine: Long, job: Long, bps: Long)
+
+    /** HTTP basic / FTP login; never persisted by the engine. */
+    external fun jobSetCredentials(engine: Long, job: Long, user: String?, password: String?)
+
+    /** Moves a job's output; only while it is not running. */
+    external fun jobSetOutputPath(engine: Long, job: Long, path: String)
+
+    /** One tab-separated line per source: url, bytes, bps, latencyUs, connections, errors, active. */
+    external fun jobSources(engine: Long, job: Long): Array<String>
+
+    /** Installs the engine log sink at [level] (0 error .. 4 trace; -1 removes it). */
+    external fun setLogLevel(engine: Long, level: Int)
+
+    /** Engine log lines since the last call: "epochMs\tlevel\tmessage". */
+    external fun drainLogs(): Array<String>
+
     /** Starts a job from CREATED, PAUSED, FAILED or CANCELLED (reuses completed ranges). */
     external fun jobStart(engine: Long, job: Long)
 
@@ -53,7 +93,9 @@ object HydraNative {
 
     /**
      * [state, errorCode, bytesDownloaded, totalBytes, bytesPerSecond,
-     * etaSeconds, activeConnections, createdAtMs, finishedAtMs]
+     * etaSeconds, activeConnections, createdAtMs, finishedAtMs, startedAtMs,
+     * averageBytesPerSecond, activeSources, completedRanges, totalRanges,
+     * retryCount, stallCount]
      */
     external fun jobNumbers(engine: Long, job: Long): LongArray
 
