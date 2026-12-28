@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Finished files that stay in app storage (below Android 10, or if the
+         move to Downloads failed) are opened through this provider. -->
+    <external-files-path name="downloads" path="Download/" />
+    <files-path name="internal" path="downloads/" />
+</paths>

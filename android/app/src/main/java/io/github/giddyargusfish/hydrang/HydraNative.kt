@@ -4,6 +4,8 @@ package io.github.giddyargusfish.hydrang
  * JNI surface of libhydrang.so (crates/hydra-jni), which links libhydra
  * (hya-ffi, MIT OR Apache-2.0). Every call throws RuntimeException with
  * hydra's error message on failure.
+ *
+ * Only [DownloadManager] talks to this object.
  */
 object HydraNative {
     init {
@@ -13,30 +15,67 @@ object HydraNative {
     /** libhydra (hya-ffi) version string. */
     external fun version(): String
 
-    /** Creates an engine and returns its opaque handle. */
-    external fun engineCreate(userAgent: String): Long
+    /** Creates an engine that persists job state (range maps) at [statePath]. */
+    external fun engineCreate(userAgent: String, statePath: String): Long
 
-    /** Shuts the engine down (2 s budget) and frees it. */
+    /** Shuts the engine down (2 s budget, running jobs are paused) and frees it. */
     external fun engineDestroy(engine: Long)
 
-    /** Creates and starts a single-URL job writing to [outputPath]; returns its id. */
-    external fun download(engine: Long, url: String, outputPath: String): Long
+    /** Loads persisted jobs; they come back PAUSED. Returns how many. */
+    external fun engineRestore(engine: Long): Int
 
-    /** The job's hydra_job_state_t value; see [JobState]. */
-    external fun jobState(engine: Long, job: Long): Int
+    /** Atomically writes every job's state to the state file. */
+    external fun engineSnapshot(engine: Long)
 
-    /** [bytesDownloaded, totalBytes, bytesPerSecond, etaSeconds, activeConnections] */
-    external fun jobProgress(engine: Long, job: Long): LongArray
+    /** Maximum simultaneous downloads. */
+    external fun setMaxJobs(engine: Long, max: Int)
 
-    /** Cancels the job, keeping the partial file. */
-    external fun jobCancel(engine: Long, job: Long)
+    /** Every job id the engine knows. */
+    external fun listJobs(engine: Long): LongArray
+
+    /** Creates a resumable job (not started) writing to [outputPath]; returns its id. */
+    external fun createJob(engine: Long, url: String, outputPath: String): Long
+
+    /** Starts a job from CREATED, PAUSED, FAILED or CANCELLED (reuses completed ranges). */
+    external fun jobStart(engine: Long, job: Long)
+
+    /** Asks a running job to pause; PAUSED arrives as an event. */
+    external fun jobPause(engine: Long, job: Long)
+
+    /** Resumes a PAUSED job from its range map. */
+    external fun jobResume(engine: Long, job: Long)
+
+    /** Cancels a job, optionally deleting the partial file. */
+    external fun jobCancel(engine: Long, job: Long, deletePartial: Boolean)
+
+    /** Forgets a terminal job (the file is left alone). */
+    external fun jobRemove(engine: Long, job: Long)
+
+    /**
+     * [state, errorCode, bytesDownloaded, totalBytes, bytesPerSecond,
+     * etaSeconds, activeConnections, createdAtMs, finishedAtMs]
+     */
+    external fun jobNumbers(engine: Long, job: Long): LongArray
+
+    /** [url, outputPath, fileName, errorMessage] */
+    external fun jobStrings(engine: Long, job: Long): Array<String>
+
+    /**
+     * Null on timeout, [-1] after shutdown, otherwise [kind, state, jobId,
+     * bytesDownloaded, totalBytes, bytesPerSecond, etaSeconds,
+     * activeConnections, errorCode, httpStatus].
+     */
+    external fun eventWait(engine: Long, timeoutMs: Int): LongArray?
+
+    /** Releases a blocked [eventWait]. */
+    external fun eventWake(engine: Long)
 }
 
 /** Mirrors hydra_job_state_t in include/hydra.h. */
 enum class JobState(val label: String) {
-    CREATED("Created"),
+    CREATED("Waiting"),
     QUEUED("Queued"),
-    RESOLVING("Resolving"),
+    RESOLVING("Connecting"),
     DOWNLOADING("Downloading"),
     PAUSED("Paused"),
     VERIFYING("Verifying"),
@@ -45,8 +84,18 @@ enum class JobState(val label: String) {
     CANCELLED("Cancelled");
 
     val isTerminal: Boolean get() = this == COMPLETED || this == FAILED || this == CANCELLED
+    val isActive: Boolean get() = this == QUEUED || this == RESOLVING || this == DOWNLOADING || this == VERIFYING
 
     companion object {
-        fun from(value: Int): JobState? = entries.getOrNull(value)
+        fun from(value: Int): JobState = entries.getOrNull(value) ?: FAILED
     }
+}
+
+/** Mirrors hydra_event_type_t. */
+object EventKind {
+    const val PROGRESS = 4
+    const val PAUSED = 5
+    const val COMPLETED = 11
+    const val FAILED = 12
+    const val CANCELLED = 13
 }
