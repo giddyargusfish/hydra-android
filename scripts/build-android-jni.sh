@@ -24,5 +24,10 @@ cargo ndk \
   -o "$OUT" \
   build -p hydra-jni "${args[@]}"
 
+# hya-ffi declares crate-type cdylib too, so cargo-ndk also copies its
+# standalone libhydra.so. The app only needs libhydrang.so (which already
+# contains the engine), so drop the duplicate to keep the APK small.
+find "$OUT" -name 'libhydra.so' -delete
+
 echo "Built:"
 find "$OUT" -name '*.so' -print

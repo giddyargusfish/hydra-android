@@ -63,7 +63,9 @@ jobs:
       - name: Build libhydrang.so (arm64-v8a, armeabi-v7a, x86_64)
         run: scripts/build-android-jni.sh
 
-      - name: Check 16 KB page alignment
+      # Play's 16 KB page-size rule covers 64-bit ABIs; armeabi-v7a (32-bit)
+      # keeps 4 KB pages and is only reported.
+      - name: Check 16 KB page alignment (64-bit ABIs)
         run: |
           set -euo pipefail
           READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
@@ -71,6 +73,7 @@ jobs:
           for so in android/app/src/main/jniLibs/*/libhydrang.so; do
             aligns="$("$READELF" -lW "$so" | awk '$1=="LOAD"{print $NF}' | sort -u | tr '\n' ' ')"
             echo "$so: LOAD align $aligns($(du -h "$so" | cut -f1))"
+            case "$so" in */armeabi-v7a/*) continue ;; esac
             for a in $aligns; do
               if [ $((a)) -lt 16384 ]; then
                 echo "::error file=$so::LOAD segment alignment $a is below 16 KB"
