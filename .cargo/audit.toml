@@ -21,4 +21,11 @@ ignore = [
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
+    # zbus 5.19 via ksni, dark-light, mundy and system_shutdown (hya-gui's
+    # Linux tray/theme/shutdown stack). Fixed only in zbus 6.9, which none of
+    # those crates accept yet. Not in hya-ffi or the HydraNG Android app.
+    "RUSTSEC-2026-0724",
+    # chrono unmaintained, no known vulnerability: used by hya-cli and hya-gui
+    # only. No fixed upgrade exists.
+    "RUSTSEC-2026-0543",
 ]

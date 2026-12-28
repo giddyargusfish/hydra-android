@@ -164,6 +164,13 @@ jobs:
         with:
           fetch-depth: 0
 
+      # The giddyargusfish/hydra-android fork carries no tags of its own (and
+      # pushing upstream's v* tags here would fire release.yml for each one),
+      # so fetch the published ones from upstream for the old-header check.
+      - name: Fetch upstream release tags
+        shell: bash
+        run: git fetch --no-recurse-submodules --tags https://github.com/ja7ad/hydra.git
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
