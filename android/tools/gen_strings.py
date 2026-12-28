@@ -33,7 +33,8 @@ PATTERNS = [
     r'\bTool\(\s*"[a-z]+",\s*' + LIT,
     r'\bSwitchRow\(\s*' + LIT + r'\s*,[^\n]*?,\s*' + LIT,      # subtitle
     r'\bPermissionRow\(\s*' + LIT + r'\s*,\s*' + LIT,
-    r'^\s*[A-Z_0-9]+\(\s*' + LIT,                              # enum labels
+    r'\b[A-Z][A-Z_0-9]+\(\s*' + LIT,                          # enum labels
+    r'\b(?:item|sub|mi)\(\s*\(?' + LIT,                         # menu items
     r'"[a-z]+" to ' + LIT,                                     # id to label pairs
     r'\bTriple\(' + LIT,
     r'\bSoundEvent|WhenDone',

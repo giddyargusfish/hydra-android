@@ -218,8 +218,10 @@ Inventory source: `crates/hydra-gui/src/ui/{toolbar,categories,table,menu}.rs`,
 - [ ] HLS / DASH stream downloads: `hya-stream` (MIT/Apache) parses and plans
   but does no I/O; wiring it needs a segment fetcher on the Android side.
   Planned: JNI `hlsPlan` + Kotlin segment fetcher/AES-128 decrypt.
-- [ ] Metalink (`hydra_metalink_*` exists in the C ABI): planned; small JNI
-  addition.
+- [~] Metalink: a `.metalink`/`.meta4` URL in Add URL, or Tasks > "Add
+  downloads from a Metalink file", adds every file in the document through
+  `hydra_job_create_from_metalink` (mirrors, size, ranking and digest come
+  from the document). Choosing a subset of files: [ ] (adds all for now).
 - [ ] Plugins (`hya-plugin`, wasm host on `wasmi`): not attempted in this PR.
   It is MIT/Apache and pure Rust, so it should build for Android; the cost is
   APK size and a plugin manager UI. Plan: measure the .so size increase in a
@@ -228,7 +230,8 @@ Inventory source: `crates/hydra-gui/src/ui/{toolbar,categories,table,menu}.rs`,
 - [ ] Virus scanner after download (desktop runs an external program): N/A —
   Android apps can't run other apps' binaries; Play Protect scans installed
   APKs.
-- [ ] ZIP preview window: planned (Java's `ZipInputStream` can list entries).
+- [~] ZIP preview: "Preview ZIP contents" in Properties for finished
+  .zip/.apk/.jar files (lists entries and sizes).
 
 ### Not applicable on Android
 - Browser extensions (Chrome/Edge/Firefox/Safari): replaced by share and
@@ -238,6 +241,14 @@ Inventory source: `crates/hydra-gui/src/ui/{toolbar,categories,table,menu}.rs`,
   messaging host, macOS dock/menu integration.
 
 ### Translations
-- [~] English (source).
-- [ ] The desktop's other languages: in progress (fresh translations, not
-  copied from the GPL locale files).
+The desktop ships 30 locale files under `crates/hydra-gui/assets/locale`,
+which is GPL-3.0, so none of their text was copied. HydraNG's translations
+are written fresh in `android/tools/i18n/core.py` (generated into
+`android/tools/i18n/<locale>.json` and `res/values-*/strings_ui.xml`).
+- [~] English: all UI text (339 strings).
+- [~] ar, cs, da, de, el, es, fa, fi, fr, he, hi, hu, id, it, ja, ko, nl, pl,
+  pt, pt-BR, ro, ru, sv, th, tr, uk, vi, zh (Simplified), zh-Hant: the core
+  UI — toolbar, categories tree, table columns, statuses, main dialogs and
+  menus, theme names (85 of 339 strings). The rest (mostly Options and
+  Properties explanations) falls back to English. Plan: extend `core.py`;
+  native-speaker review welcome, the translations are machine-quality.

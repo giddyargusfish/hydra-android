@@ -311,6 +311,54 @@ class DownloadManager private constructor(private val context: Context) {
         }.getOrElse { AddResult.Failed(it.message ?: "Could not add the download") }
     }
 
+    fun isMetalink(source: String): Boolean {
+        val path = source.substringBefore('?').substringBefore('#').lowercase()
+        return path.endsWith(".metalink") || path.endsWith(".meta4")
+    }
+
+    /**
+     * Adds every file of a Metalink document (a local file or an http(s)
+     * URL). The document supplies mirrors, size, ranking and digests.
+     * Returns how many were added, or an error message.
+     */
+    fun addMetalink(source: String, startNow: Boolean, queue: String?, category: String?): Pair<Int, String?> {
+        val s = _settings.value
+        val files = runCatching { HydraNative.metalinkFiles(engine, source) }.getOrElse { return 0 to (it.message ?: "Not a Metalink document") }
+        if (files.isEmpty()) return 0 to "The Metalink document lists no files"
+        val proxyOn = s.proxyType != ProxyType.NONE && s.proxyHost.isNotBlank()
+        val headers = if (s.userAgent.isNotBlank()) arrayOf("User-Agent", s.userAgent.trim()) else emptyArray()
+        var added = 0
+        var lastError: String? = null
+        files.forEachIndexed { index, line ->
+            val p = line.split('\t')
+            val name = sanitize(p.getOrNull(0)?.substringAfterLast('/')?.ifBlank { null } ?: "metalink-file-${index + 1}")
+            val file = uniqueFile(name)
+            val numbers = longArrayOf(s.connections.toLong(), 0, 1, 0, 0, if (proxyOn) s.proxyType.ffi.toLong() else 0, s.proxyPort.toLong(), 0)
+            val strings = arrayOf<String?>(null, if (proxyOn) s.proxyHost else null, if (proxyOn) s.proxyUser.ifBlank { null } else null, if (proxyOn) s.proxyPass.ifBlank { null } else null, null, null)
+            runCatching { HydraNative.createFromMetalink(engine, source, index, file.absolutePath, numbers, strings, headers) }
+                .onSuccess { id ->
+                    synchronized(lock) {
+                        meta[id] = JobMeta(
+                            category = category ?: Categories.forName(file.name, s.categories), queue = queue,
+                            queueOrder = System.currentTimeMillis() + index, description = "Metalink",
+                            lastTryAt = if (startNow) System.currentTimeMillis() else 0,
+                            checksumHex = p.getOrNull(3) ?: "",
+                        )
+                        if (startNow) wanted += id
+                        persistLocked()
+                    }
+                    added++
+                    // Refresh so the next uniqueFile() sees this name as taken.
+                    refresh()
+                }
+                .onFailure { lastError = it.message }
+        }
+        AppLog.i("Metalink: added $added of ${files.size} file(s) from $source")
+        reconcile()
+        if (added > 0 && (startNow || queueRunning(queue))) DownloadService.ensureRunning(context)
+        return added to lastError
+    }
+
     private fun queueRunning(name: String?) = name != null && _queues.value.any { it.name == name && it.running }
 
     // ---- download actions -------------------------------------------------

@@ -96,6 +96,12 @@ fun AddUrlDialog(manager: DownloadManager, initialUrl: String, filter: Filter, o
         busy = true
         error = null
         scope.launch {
+            if (manager.isMetalink(url.trim())) {
+                val (n, err) = withContext(Dispatchers.IO) { manager.addMetalink(url.trim(), startNow, queue, category) }
+                busy = false
+                if (n > 0) { onAdded(); onDismiss() } else error = err
+                return@launch
+            }
             val r = withContext(Dispatchers.IO) {
                 manager.add(
                     AddRequest(

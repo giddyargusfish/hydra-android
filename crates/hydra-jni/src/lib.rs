@@ -29,11 +29,13 @@ use hydra::{
     hydra_engine_set_max_jobs, hydra_engine_shutdown, hydra_engine_snapshot, hydra_engine_t,
     hydra_error_code_t, hydra_error_free, hydra_error_name, hydra_error_t, hydra_event_t,
     hydra_event_wait, hydra_event_wake, hydra_ffi_version_string, hydra_header_t, hydra_job_cancel,
-    hydra_job_config_init, hydra_job_config_t, hydra_job_create, hydra_job_get_snapshot,
-    hydra_job_get_sources, hydra_job_id_array_free, hydra_job_id_array_t, hydra_job_id_t,
-    hydra_job_pause, hydra_job_remove, hydra_job_resume, hydra_job_set_credentials,
+    hydra_job_config_init, hydra_job_config_t, hydra_job_create, hydra_job_create_from_metalink,
+    hydra_job_get_snapshot, hydra_job_get_sources, hydra_job_id_array_free, hydra_job_id_array_t,
+    hydra_job_id_t, hydra_job_pause, hydra_job_remove, hydra_job_resume, hydra_job_set_credentials,
     hydra_job_set_max_bytes_per_second, hydra_job_set_output_path, hydra_job_snapshot_free,
-    hydra_job_snapshot_t, hydra_job_start, hydra_last_error, hydra_progress_t,
+    hydra_job_snapshot_t, hydra_job_start, hydra_last_error, hydra_metalink_fetch,
+    hydra_metalink_file_array_free, hydra_metalink_file_array_t, hydra_metalink_files,
+    hydra_metalink_free, hydra_metalink_open, hydra_metalink_t, hydra_progress_t,
     hydra_proxy_config_t, hydra_source_array_free, hydra_source_array_t, hydra_string_t,
 };
 use jni::objects::{JClass, JLongArray, JObject, JObjectArray, JString};
@@ -613,23 +615,61 @@ pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_createJ
         }
         let url_ptrs: Vec<*const c_char> = url_strings.iter().map(|u| u.as_ptr()).collect();
         let out = jstring_to_cstring(env, &output_path)?;
+        let opts = JobOptions::read(env, &numbers, &strings, &headers)?;
+        let parts = opts.parts()?;
+        let cfg = opts.config(&out, &url_ptrs, &parts)?;
+        let mut id: hydra_job_id_t = 0;
+        // SAFETY: valid engine; cfg initialised; every pointer outlives the call.
+        check(unsafe { hydra_job_create(e, &cfg, &mut id) })?;
+        Ok(id as jlong)
+    })
+}
 
+/// Job options shared by `createJobEx` and `createFromMetalink`.
+struct JobOptions {
+    nums: [jlong; 8],
+    strs: Vec<Option<CString>>,
+    headers: Vec<Option<CString>>,
+}
+
+/// Values derived from [`JobOptions`] that the config points into.
+struct JobParts {
+    digest: Vec<u8>,
+    header_pairs: Vec<hydra_header_t>,
+    proxy: hydra_proxy_config_t,
+}
+
+impl JobOptions {
+    fn read(
+        env: &mut JNIEnv,
+        numbers: &JLongArray,
+        strings: &JObjectArray,
+        headers: &JObjectArray,
+    ) -> BridgeResult<JobOptions> {
         let mut nums = [0 as jlong; 8];
         if !numbers.is_null() {
-            let len = env.get_array_length(&numbers).map_err(|e| e.to_string())? as usize;
+            let len = env.get_array_length(numbers).map_err(|e| e.to_string())? as usize;
             let take = len.min(nums.len());
-            env.get_long_array_region(&numbers, 0, &mut nums[..take])
+            env.get_long_array_region(numbers, 0, &mut nums[..take])
                 .map_err(|e| e.to_string())?;
         }
-        let mut strs = string_array(env, &strings)?;
+        let mut strs = string_array(env, strings)?;
         strs.resize_with(6, || None);
-        let header_strs = string_array(env, &headers)?;
+        let headers = string_array(env, headers)?;
+        Ok(JobOptions {
+            nums,
+            strs,
+            headers,
+        })
+    }
 
-        let digest = match &strs[0] {
-            Some(h) if nums[4] != 0 => hex_bytes(&h.to_string_lossy())?,
+    fn parts(&self) -> BridgeResult<JobParts> {
+        let digest = match &self.strs[0] {
+            Some(h) if self.nums[4] != 0 => hex_bytes(&h.to_string_lossy())?,
             _ => Vec::new(),
         };
-        let header_pairs: Vec<hydra_header_t> = header_strs
+        let header_pairs = self
+            .headers
             .chunks(2)
             .filter_map(|c| match c {
                 [Some(n), Some(v)] => Some(hydra_header_t {
@@ -640,14 +680,29 @@ pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_createJ
             })
             .collect();
         let proxy = hydra_proxy_config_t {
-            kind: nums[5].max(0) as u32,
-            port: nums[6].clamp(0, 65535) as u16,
+            kind: self.nums[5].max(0) as u32,
+            port: self.nums[6].clamp(0, 65535) as u16,
             reserved: [0; 2],
-            host: opt_ptr(&strs[1]),
-            username: opt_ptr(&strs[2]),
-            password: opt_ptr(&strs[3]),
+            host: opt_ptr(&self.strs[1]),
+            username: opt_ptr(&self.strs[2]),
+            password: opt_ptr(&self.strs[3]),
         };
+        Ok(JobParts {
+            digest,
+            header_pairs,
+            proxy,
+        })
+    }
 
+    /// A job config pointing into `self`, `out`, `urls` and `parts`, which
+    /// must all outlive its use.
+    fn config(
+        &self,
+        out: &CString,
+        urls: &[*const c_char],
+        parts: &JobParts,
+    ) -> BridgeResult<hydra_job_config_t> {
+        let nums = &self.nums;
         let mut cfg = MaybeUninit::<hydra_job_config_t>::zeroed();
         // SAFETY: `cfg` has size_of::<hydra_job_config_t>() writable bytes.
         check(unsafe {
@@ -658,38 +713,34 @@ pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_createJ
         })?;
         // SAFETY: fully initialised by hydra_job_config_init.
         let mut cfg = unsafe { cfg.assume_init() };
-        cfg.urls = url_ptrs.as_ptr();
-        cfg.url_count = url_ptrs.len();
+        cfg.urls = urls.as_ptr();
+        cfg.url_count = urls.len();
         cfg.output_path = out.as_ptr();
         cfg.max_connections = nums[0].max(0) as u32;
         cfg.max_retries = nums[1].max(0) as u32;
         cfg.priority = nums[2].clamp(0, 2) as u32;
         cfg.max_bytes_per_second = nums[3].max(0) as u64;
-        if !digest.is_empty() {
+        if !parts.digest.is_empty() {
             cfg.checksum = hydra_checksum_t {
                 algorithm: nums[4] as u32,
                 reserved: 0,
-                digest: digest.as_ptr(),
-                digest_len: digest.len(),
+                digest: parts.digest.as_ptr(),
+                digest_len: parts.digest.len(),
             };
         }
-        if proxy.kind != 0 && !proxy.host.is_null() {
-            cfg.proxy = &proxy;
+        if parts.proxy.kind != 0 && !parts.proxy.host.is_null() {
+            cfg.proxy = &parts.proxy;
         }
-        cfg.username = opt_ptr(&strs[4]);
-        cfg.password = opt_ptr(&strs[5]);
-        if !header_pairs.is_empty() {
-            cfg.headers = header_pairs.as_ptr();
-            cfg.header_count = header_pairs.len();
+        cfg.username = opt_ptr(&self.strs[4]);
+        cfg.password = opt_ptr(&self.strs[5]);
+        if !parts.header_pairs.is_empty() {
+            cfg.headers = parts.header_pairs.as_ptr();
+            cfg.header_count = parts.header_pairs.len();
         }
         cfg.resume = 1;
         cfg.auto_start = u8::from(nums[7] != 0);
-
-        let mut id: hydra_job_id_t = 0;
-        // SAFETY: valid engine; cfg initialised; every pointer outlives the call.
-        check(unsafe { hydra_job_create(e, &cfg, &mut id) })?;
-        Ok(id as jlong)
-    })
+        Ok(cfg)
+    }
 }
 
 /// `HydraNative.setMaxBytesPerSecond(engine: Long, bps: Long)` — 0 = unlimited.
@@ -890,5 +941,116 @@ pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_drainLo
             .map(|mut q| q.drain(..).collect())
             .unwrap_or_default();
         new_string_array(env, &lines)
+    })
+}
+
+// ---- Metalink ------------------------------------------------------------------
+
+/// Owned Metalink document, freed on drop.
+struct Metalink(*mut hydra_metalink_t);
+
+impl Drop for Metalink {
+    fn drop(&mut self) {
+        // SAFETY: produced by hydra_metalink_open/fetch and freed exactly once.
+        unsafe { hydra_metalink_free(self.0) };
+    }
+}
+
+/// Opens a local `.metalink`/`.meta4` file, or fetches one over HTTP(S).
+fn open_metalink(engine: jlong, source: &CString) -> BridgeResult<Metalink> {
+    let mut doc: *mut hydra_metalink_t = std::ptr::null_mut();
+    let text = source.to_string_lossy();
+    let rc = if text.starts_with("http://") || text.starts_with("https://") {
+        let e = engine_ptr(engine)?;
+        // SAFETY: valid engine; `source` outlives the call; `doc` is writable.
+        unsafe { hydra_metalink_fetch(e, source.as_ptr(), &mut doc) }
+    } else {
+        // SAFETY: `source` is NUL-terminated; `doc` is writable.
+        unsafe { hydra_metalink_open(source.as_ptr(), &mut doc) }
+    };
+    check(rc)?;
+    if doc.is_null() {
+        return Err("empty Metalink document".into());
+    }
+    Ok(Metalink(doc))
+}
+
+/// `HydraNative.metalinkFiles(engine: Long, source: String): Array<String>`
+///
+/// One line per file: `name \t size \t mirrorCount \t digest`.
+#[no_mangle]
+pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_metalinkFiles<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    engine: jlong,
+    source: JString<'local>,
+) -> jobjectArray {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let src = jstring_to_cstring(env, &source)?;
+        let doc = open_metalink(engine, &src)?;
+        let mut a = hydra_metalink_file_array_t {
+            items: std::ptr::null_mut(),
+            len: 0,
+        };
+        // SAFETY: valid document; `a` is writable.
+        check(unsafe { hydra_metalink_files(doc.0, &mut a) })?;
+        let lines: Vec<String> = if a.items.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: library-owned array of `len` items.
+            unsafe { std::slice::from_raw_parts(a.items, a.len) }
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{}\t{}\t{}\t{}",
+                        hstr(&f.name),
+                        f.size,
+                        f.mirror_count,
+                        hstr(&f.digest)
+                    )
+                })
+                .collect()
+        };
+        // SAFETY: produced by hydra_metalink_files above.
+        unsafe { hydra_metalink_file_array_free(&mut a) };
+        new_string_array(env, &lines)
+    })
+}
+
+/// `HydraNative.createFromMetalink(engine, source, fileIndex, outputPath,
+/// numbers, strings, headers): Long` — the document supplies the mirrors,
+/// size, ranking and digest; `numbers`/`strings`/`headers` are as for
+/// `createJobEx` (checksum fields are optional overrides).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_createFromMetalink<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    engine: jlong,
+    source: JString<'local>,
+    file_index: jint,
+    output_path: JString<'local>,
+    numbers: JLongArray<'local>,
+    strings: JObjectArray<'local>,
+    headers: JObjectArray<'local>,
+) -> jlong {
+    guard(&mut env, 0, |env| {
+        let e = engine_ptr(engine)?;
+        let src = jstring_to_cstring(env, &source)?;
+        let doc = open_metalink(engine, &src)?;
+        let out = jstring_to_cstring(env, &output_path)?;
+        let opts = JobOptions::read(env, &numbers, &strings, &headers)?;
+        let parts = opts.parts()?;
+        let mut cfg = opts.config(&out, &[], &parts)?;
+        cfg.urls = std::ptr::null();
+        cfg.url_count = 0;
+        let mut id: hydra_job_id_t = 0;
+        // SAFETY: valid engine and document; cfg initialised; pointers outlive the call.
+        check(unsafe {
+            hydra_job_create_from_metalink(e, doc.0, file_index.max(0) as usize, &cfg, &mut id)
+        })?;
+        Ok(id as jlong)
     })
 }

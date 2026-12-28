@@ -76,6 +76,7 @@ fun PropertiesScreen(manager: DownloadManager, id: Long, onBack: () -> Unit) {
     var expected by remember(id) { mutableStateOf(item.meta.checksumHex) }
     var hashing by remember { mutableStateOf<Long?>(null) }
     var computed by remember { mutableStateOf<String?>(null) }
+    var zipEntries by remember { mutableStateOf<List<Pair<String, Long>>?>(null) }
 
     SubScreen(
         title = (if (item.total > 0 && !item.isFinished) "${(item.fraction * 100).toInt()}% " else "") + item.fileName,
@@ -118,6 +119,22 @@ fun PropertiesScreen(manager: DownloadManager, id: Long, onBack: () -> Unit) {
                 OutlinedButton(onClick = { manager.redownload(id) }) { Text(tr("Redownload")) }
                 OutlinedButton(onClick = { renaming = item.fileName }) { Text(tr("Move/Rename")) }
                 OutlinedButton(onClick = { deleting = true }) { Text(tr("Delete")) }
+                if (item.isFinished && item.fileName.lowercase().let { it.endsWith(".zip") || it.endsWith(".apk") || it.endsWith(".jar") }) {
+                    OutlinedButton(onClick = {
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val out = ArrayList<Pair<String, Long>>()
+                            runCatching {
+                                java.util.zip.ZipInputStream(manager.openInput(item) ?: return@runCatching).use { z ->
+                                    while (out.size < 2_000) {
+                                        val e = z.nextEntry ?: break
+                                        out += e.name to e.size
+                                    }
+                                }
+                            }
+                            zipEntries = out
+                        }
+                    }) { Text(tr("Preview ZIP contents")) }
+                }
             }
 
             SectionHeader("Sources")
@@ -212,6 +229,20 @@ fun PropertiesScreen(manager: DownloadManager, id: Long, onBack: () -> Unit) {
             },
             confirmButton = { TextButton(onClick = { err = manager.rename(id, text); if (err == null) renaming = null }) { Text(tr("Rename")) } },
             dismissButton = { TextButton(onClick = { renaming = null }) { Text(tr("Cancel")) } },
+        )
+    }
+    zipEntries?.let { entries ->
+        AlertDialog(
+            onDismissRequest = { zipEntries = null },
+            title = { Text(tr("ZIP contents") + " (${entries.size})") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    entries.forEach { (n, size) ->
+                        Text(n + if (size >= 0) "  ·  " + formatBytes(size) else "", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { zipEntries = null }) { Text(tr("Close")) } },
         )
     }
     if (deleting) {

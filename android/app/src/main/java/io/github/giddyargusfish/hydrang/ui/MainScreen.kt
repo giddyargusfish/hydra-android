@@ -247,6 +247,18 @@ private fun MainScreen(
         }
     }
 
+    // Desktop: Tasks > open a Metalink document.
+    val importMetalink = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch(Dispatchers.IO) {
+            val local = java.io.File(context.cacheDir, "import-${System.currentTimeMillis()}.meta4")
+            runCatching { context.contentResolver.openInputStream(uri)!!.use { i -> local.outputStream().use { i.copyTo(it) } } }
+            val (n, err) = manager.addMetalink(local.absolutePath, settings.startImmediately, null, null)
+            local.delete()
+            if (n > 0) withContext(Dispatchers.Main) { onFirstDownload() }
+            manager.reportError(if (n > 0) context.tr("Added") + ": $n" else err ?: "Metalink import failed")
+        }
+    }
+
     ModalNavigationDrawer(
         drawerState = drawer,
         drawerContent = {
@@ -291,6 +303,7 @@ private fun MainScreen(
                                 onBatch = { dialog = Dialog.Batch("") },
                                 onBatchClipboard = { dialog = Dialog.Batch(clipboardText(context)) },
                                 onBatchFile = { importBatch.launch(arrayOf("text/*")) },
+                                onMetalink = { importMetalink.launch(arrayOf("*/*")) },
                                 onExportUrls = { exportUrls.launch("hydrang-urls.txt") },
                                 onSelectAll = { selected = visible.map { it.id }.toSet() },
                                 onSpeed = { dialog = Dialog.Speed },
@@ -475,6 +488,7 @@ private fun MainMenu(
     onBatch: () -> Unit,
     onBatchClipboard: () -> Unit,
     onBatchFile: () -> Unit,
+    onMetalink: () -> Unit,
     onExportUrls: () -> Unit,
     onSelectAll: () -> Unit,
     onSpeed: () -> Unit,
@@ -502,6 +516,7 @@ private fun MainMenu(
                     item("Add batch download", onBatch)()
                     item("Add batch download from clipboard", onBatchClipboard)()
                     item("Add batch download from text file", onBatchFile)()
+                    item("Add downloads from a Metalink file", onMetalink)()
                     item("Export download URLs", onExportUrls)()
                     item("Import and export", { navigate(Screen.Options) })()
                     item("Exit", {

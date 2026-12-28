@@ -55,6 +55,20 @@ object HydraNative {
         headers: Array<String>,
     ): Long
 
+    /** Files in a Metalink document (local path or http(s) URL): "name\tsize\tmirrors\tdigest". */
+    external fun metalinkFiles(engine: Long, source: String): Array<String>
+
+    /** Creates a job for file [fileIndex] of a Metalink document; options as for [createJobEx]. */
+    external fun createFromMetalink(
+        engine: Long,
+        source: String,
+        fileIndex: Int,
+        outputPath: String,
+        numbers: LongArray,
+        strings: Array<String?>,
+        headers: Array<String>,
+    ): Long
+
     /** Engine-wide rate limit in bytes/s, applied at once (0 = unlimited). */
     external fun setMaxBytesPerSecond(engine: Long, bps: Long)
 
