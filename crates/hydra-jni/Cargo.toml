@@ -1,0 +1,25 @@
+[package]
+name = "hydra-jni"
+version = "0.1.0"
+edition.workspace = true
+# Permissive, like hya-ffi. This crate is linked into the HydraNG Android app,
+# so it must NEVER depend on hya-cli, hya-gui, hya-host or hya-updater (GPL).
+# CI enforces this with a `cargo tree` check (see .github/workflows/android.yml).
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/giddyargusfish/hydra-android"
+description = "JNI bridge between the HydraNG Android app and libhydra (hya-ffi)"
+publish = false
+
+[lib]
+# Produces libhydrang.so, loaded by the app with System.loadLibrary("hydrang").
+# hya-ffi is linked in statically through its rlib, so one .so per ABI carries
+# both the engine and the JNI entry points.
+name = "hydrang"
+crate-type = ["cdylib"]
+
+[dependencies]
+hya-ffi = { path = "../hydra-ffi" }
+jni = { version = "0.21", default-features = false }
+
+[lints]
+workspace = true

@@ -1,0 +1,12 @@
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+# Built by scripts/build-android-jni.sh / CI; never committed.
+app/src/main/jniLibs/
+# Signing material is never committed (see the signing checklist).
+*.jks
+*.keystore
+*.p12
+keystore.properties
