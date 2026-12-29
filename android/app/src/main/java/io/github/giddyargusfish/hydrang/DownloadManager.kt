@@ -330,7 +330,7 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
         if (s.userAgent.isNotBlank()) headers += listOf("User-Agent", s.userAgent.trim())
         val proxyOn = s.proxyType != ProxyType.NONE && s.proxyHost.isNotBlank()
         val numbers = longArrayOf(
-            (request.connections.takeIf { it > 0 } ?: s.connections).toLong(),
+            (request.connections.takeIf { it > 0 } ?: adaptiveConnections(s)).toLong(),
             0,
             1,
             request.speedLimit,
@@ -400,6 +400,17 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
             AddResult.Added(id)
         }.getOrElse { AddResult.Failed(it.message ?: "Could not add the video") }
     }
+
+    /**
+     * Connections for a new download when the user set none. With adaptive
+     * connections on, a metered (mobile) network gets at most 4 so one file
+     * does not flood a cellular link, and an unmetered one the full count.
+     */
+    private fun adaptiveConnections(s: AppSettings): Int =
+        if (s.adaptiveConnections && metered) minOf(4, s.connections) else s.connections
+
+    fun isIgnoringBatteryOptimizations(): Boolean =
+        context.getSystemService(android.os.PowerManager::class.java)?.isIgnoringBatteryOptimizations(context.packageName) ?: true
 
     /** What [LinkType.AUTO] resolves a link to. */
     fun detectType(text: String): LinkType {
@@ -585,6 +596,28 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
             val s = runCatching { JobState.from(HydraNative.jobNumbers(engine, id)[0].toInt()) }.getOrNull()
             if (s == null || s.isTerminal) break
             Thread.sleep(100)
+        }
+    }
+
+    /** Desktop "Redownload As A Copy": the same link again, saved under a new name; the original stays. */
+    fun redownloadAsCopy(id: Long) {
+        scope.launch {
+            val item = _items.value.firstOrNull { it.id == id } ?: return@launch
+            val m = item.meta
+            val r = when (item.kind) {
+                JobKind.VIDEO -> video.copyOf(id)?.let { addVideo(it.copy(startNow = true)) } ?: AddResult.Failed("Download not found")
+                JobKind.TORRENT -> AddResult.Failed("A torrent can't be added twice")
+                JobKind.HTTP -> add(
+                    AddRequest(
+                        urls = listOf(item.url) + m.mirrors, fileName = item.fileName, category = m.category,
+                        queue = m.queue, startNow = true, description = m.description, user = m.user,
+                        password = m.password, referer = m.referer, connections = m.connections, speedLimit = m.speedLimit,
+                        checksumAlgo = runCatching { ChecksumAlgo.valueOf(m.checksumAlgo) }.getOrDefault(ChecksumAlgo.NONE),
+                        checksumHex = m.checksumHex, duplicate = DuplicateAction.RENAME,
+                    ),
+                )
+            }
+            if (r is AddResult.Failed) reportError(r.message)
         }
     }
 
@@ -829,6 +862,9 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
         }
         if (old.logLevel != newSettings.logLevel) call { HydraNative.setLogLevel(engine, newSettings.logLevel) }
         engines.forEach { e -> call { e.applySettings(newSettings) } }
+        if (old.receiverOn != newSettings.receiverOn) {
+            if (newSettings.receiverOn) ExtensionReceiver.start(context) else ExtensionReceiver.stop()
+        }
         if (old.quotaOn != newSettings.quotaOn || old.quotaMb != newSettings.quotaMb || old.quotaHours != newSettings.quotaHours) {
             quotaBlocked = quotaExceeded()
         }
@@ -950,7 +986,18 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
 
     // ---- the reconcile loop -------------------------------------------
 
-    private fun networkAllowed(): Boolean = online && (!_settings.value.wifiOnly || !metered) && !quotaBlocked
+    private fun networkAllowed(): Boolean = online && (!_settings.value.wifiOnly || !metered) && !quotaBlocked && inWindow()
+
+    /** Options > General > download window: only between the start and end hour (local time). */
+    fun inWindow(): Boolean {
+        val s = _settings.value
+        if (!s.windowOn || s.windowStartHour == s.windowEndHour) return true
+        val h = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        return if (s.windowStartHour < s.windowEndHour) h in s.windowStartHour until s.windowEndHour
+        else h >= s.windowStartHour || h < s.windowEndHour
+    }
+
+    private var lastWindow: Boolean? = null
 
     /** Brings every wanted job in line with queues, the network and the settings. */
     fun reconcile() {
@@ -1252,7 +1299,10 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
                 // Retry timers and the periodic range-map snapshot.
                 if (ticks % 5 == 0) {
                     val due = synchronized(lock) { retryAt.values.any { it <= System.currentTimeMillis() } }
-                    if (due || _queues.value.any { it.running }) reconcile()
+                    val w = inWindow()
+                    val windowChanged = lastWindow != null && lastWindow != w
+                    lastWindow = w
+                    if (due || windowChanged || _queues.value.any { it.running }) reconcile()
                 }
                 if (active && ticks % 15 == 0) snapshotNow()
             }

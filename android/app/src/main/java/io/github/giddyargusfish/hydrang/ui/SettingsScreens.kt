@@ -1,6 +1,28 @@
 package io.github.giddyargusfish.hydrang.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import android.os.Build
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.SmartDisplay
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.Icon
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import io.github.giddyargusfish.hydrang.LayoutMode
+import io.github.giddyargusfish.hydrang.Palette
+import io.github.giddyargusfish.hydrang.ThemeMode
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -166,5 +188,78 @@ fun NoticesScreen(onBack: () -> Unit) {
             }
         }
         TextButton(onClick = { openUrl(context, "https://www.gnu.org/licenses/gpl-3.0.html") }) { Text(tr("Read the GNU GPL v3")) }
+    }
+}
+
+/** Options: the settings hub (General, Torrents, YouTube, Appearance, About). */
+@Composable
+fun SettingsHubScreen(onOpen: (Screen) -> Unit, onBack: () -> Unit) {
+    SettingsPage("Options", onBack) {
+        HubRow("General", "Downloads, connections, saving, proxy, sounds, permissions, backup", Icons.Filled.Tune) { onOpen(Screen.Options) }
+        HubRow("Torrents", "DHT, encryption, peers, speed, seeding", Icons.Filled.Hub) { onOpen(Screen.Torrents) }
+        HubRow("YouTube", "Quality, subtitles, SponsorBlock, yt-dlp updates", Icons.Filled.SmartDisplay) { onOpen(Screen.YouTube) }
+        HubRow("Appearance", "Theme, palette, Dynamic Color, scale, toolbar, columns", Icons.Filled.Palette) { onOpen(Screen.Appearance) }
+        HubRow("About", "Version, licences, third-party notices", Icons.Filled.Info) { onOpen(Screen.About) }
+    }
+}
+
+@Composable
+private fun HubRow(title: String, subtitle: String, icon: ImageVector, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
+        Spacer(Modifier.width(16.dp))
+        Column(Modifier.weight(1f)) {
+            Text(tr(title), style = MaterialTheme.typography.titleMedium)
+            Text(tr(subtitle), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Icon(Icons.Filled.ChevronRight, null)
+    }
+    Hairline()
+}
+
+/** Settings > Appearance. */
+@Composable
+fun AppearanceSettingsScreen(manager: DownloadManager, onOpen: (Screen) -> Unit, onBack: () -> Unit) {
+    val s by manager.settings.collectAsState()
+    val set: (AppSettings) -> Unit = { manager.updateSettings(it) }
+    var dialog by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    SettingsPage("Appearance", onBack) {
+        SectionHeader("Theme")
+        ChoiceRow("Theme", s.theme, ThemeMode.entries.toList(), { tr(it.label) }) { set(s.copy(theme = it)) }
+        SwitchRow(
+            "Dynamic Color", s.dynamicColor,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) "Use colours from your wallpaper" else "Needs Android 12 or later",
+            enabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
+        ) { set(s.copy(dynamicColor = it)) }
+        Text(tr("Palette"), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(top = 8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(vertical = 8.dp)) {
+            Palette.entries.forEach { p ->
+                val c = hydraColors(LocalHydra.current.dark, p).accent
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clickable(enabled = !s.dynamicColor) { set(s.copy(palette = p)) }) {
+                    Box(
+                        Modifier.size(40.dp).clip(CircleShape).background(c)
+                            .border(if (s.palette == p) 3.dp else 0.dp, MaterialTheme.colorScheme.onSurface, CircleShape),
+                    )
+                    Text(tr(p.label), style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+        SectionHeader("Size")
+        ChoiceRow("Scale", SCALES.minByOrNull { kotlin.math.abs(it - s.uiScale) } ?: 1f, SCALES, { "${(it * 100).toInt()}%" }) { set(s.copy(uiScale = it)) }
+        SectionHeader("Main window")
+        ChoiceRow("Layout", s.layout, LayoutMode.entries.toList(), { tr(it.label) }) { set(s.copy(layout = it)) }
+        SwitchRow("Show categories button", s.showCategoriesButton) { set(s.copy(showCategoriesButton = it)) }
+        SwitchRow("Show toolbar text", s.toolbarLabels) { set(s.copy(toolbarLabels = it)) }
+        TextButton(onClick = { dialog = "toolbar" }) { Text(tr("Customize Toolbar")) }
+        TextButton(onClick = { dialog = "columns" }) { Text(tr("Columns")) }
+        TextButton(onClick = { openLanguageSettings(context) }) { Text(tr("Language")) }
+    }
+    when (dialog) {
+        "toolbar" -> CustomizeToolbarDialog(s, set) { dialog = null }
+        "columns" -> ColumnsDialog(s, set) { dialog = null }
     }
 }

@@ -7,6 +7,11 @@ class HydraApp : Application() {
     override fun onCreate() {
         super.onCreate()
         Notifications.createChannels(this)
+        // Browser-extension links (opt-in); the settings live in the manager's prefs.
+        runCatching {
+            val json = getSharedPreferences("hydrang", MODE_PRIVATE).getString("settings", null)
+            if (json != null && org.json.JSONObject(json).optBoolean("receiverOn")) ExtensionReceiver.start(this)
+        }
     }
 }
 

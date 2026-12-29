@@ -53,7 +53,7 @@ class MainActivity : ComponentActivity() {
                 }
             } else {
                 val settings by m.settings.collectAsState()
-                HydraTheme(settings.theme) {
+                HydraTheme(settings.theme, settings.palette, settings.dynamicColor, settings.uiScale) {
                     HydraAppUi(m, incoming, onFirstDownload = ::askForNotifications)
                 }
             }

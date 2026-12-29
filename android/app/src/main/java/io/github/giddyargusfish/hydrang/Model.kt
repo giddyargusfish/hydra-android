@@ -323,7 +323,7 @@ data class AppSettings(
     val quotaMb: Long = 500,
     val quotaHours: Long = 24,
     // ---- 0.5.0: General ----
-    /** Start with fewer connections and add more while throughput keeps rising. */
+    /** Fewer connections per download on metered (mobile) networks, the full count on unmetered ones. */
     val adaptiveConnections: Boolean = true,
     /** Only download between [windowStartHour] and [windowEndHour] (local time). */
     val windowOn: Boolean = false,

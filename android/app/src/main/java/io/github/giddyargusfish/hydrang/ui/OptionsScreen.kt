@@ -69,9 +69,9 @@ private val TABS = listOf(
 /** Desktop Options dialog: the same tabs, as chips over one scrolling page per tab. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun OptionsScreen(manager: DownloadManager, onOpen: (Screen) -> Unit, onBack: () -> Unit) {
+fun OptionsScreen(manager: DownloadManager, onOpen: (Screen) -> Unit, initialTab: String = "General", onBack: () -> Unit) {
     val s by manager.settings.collectAsState()
-    var tab by remember { mutableStateOf("General") }
+    var tab by remember { mutableStateOf(initialTab) }
     val set: (AppSettings) -> Unit = { manager.updateSettings(it) }
     SubScreen(tr("Options"), onBack) {
         Column(Modifier.fillMaxSize()) {
@@ -106,31 +106,20 @@ fun OptionsScreen(manager: DownloadManager, onOpen: (Screen) -> Unit, onBack: ()
 @Composable
 private fun GeneralTab(s: AppSettings, set: (AppSettings) -> Unit, onOpen: (Screen) -> Unit) {
     val context = LocalContext.current
+    SectionHeader("Downloading")
+    SwitchRow("Adaptive connections", s.adaptiveConnections, "At most 4 connections per file on mobile data, the full number on Wi-Fi") { set(s.copy(adaptiveConnections = it)) }
+    SwitchRow("Only download during set hours", s.windowOn) { set(s.copy(windowOn = it)) }
+    if (s.windowOn) {
+        ChoiceRow("From", s.windowStartHour, (0..23).toList(), { "%02d:00".format(it) }) { set(s.copy(windowStartHour = it)) }
+        ChoiceRow("Until", s.windowEndHour, (0..23).toList(), { "%02d:00".format(it) }) { set(s.copy(windowEndHour = it)) }
+    }
+    SectionHeader("Browser extension")
+    SwitchRow(
+        "Accept links from the Hydra browser extension", s.receiverOn,
+        "Listens on 127.0.0.1:6799 (fallback 16799) while HydraNG runs. Each link asks you to approve or decline it in a notification.",
+    ) { set(s.copy(receiverOn = it)) }
     SectionHeader("Appearance")
-    ChoiceRow("Theme", s.theme, ThemeMode.entries.toList(), { tr(it.label) }) { set(s.copy(theme = it)) }
-    ChoiceRow("Download list layout", s.layout, LayoutMode.entries.toList(), { tr(it.label) }) { set(s.copy(layout = it)) }
-    SwitchRow("Show toolbar text", s.toolbarLabels) { set(s.copy(toolbarLabels = it)) }
-    Text(tr("Toolbar buttons"), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(top = 8.dp))
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        listOf(
-            "add" to "Add URL", "resume" to "Resume", "stop" to "Stop", "stopall" to "Stop All", "delete" to "Delete",
-            "deletecompleted" to "Delete Completed", "options" to "Options", "scheduler" to "Scheduler",
-            "startqueue" to "Start Queue", "stopqueue" to "Stop Queue", "speed" to "Speed Limit",
-        ).forEach { (id, label) ->
-            FilterChip(selected = id !in s.hiddenTools, onClick = {
-                set(s.copy(hiddenTools = if (id in s.hiddenTools) s.hiddenTools - id else s.hiddenTools + id))
-            }, label = { Text(tr(label)) })
-        }
-    }
-    Text(tr("Table columns"), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(top = 8.dp))
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Col.entries.forEach { c ->
-            FilterChip(selected = c.name in s.columns, onClick = {
-                val cols = if (c.name in s.columns) s.columns - c.name else Col.entries.map { it.name }.filter { it in s.columns || it == c.name }
-                set(s.copy(columns = cols))
-            }, label = { Text(tr(c.label)) })
-        }
-    }
+    TextButton(onClick = { onOpen(Screen.Appearance) }) { Text(tr("Theme, palette, toolbar and columns")) }
     SectionHeader("Language")
     Text(tr("HydraNG follows the phone's language. On Android 13 and later you can pick a language for HydraNG alone."), style = MaterialTheme.typography.bodySmall)
     TextButton(onClick = { openLanguageSettings(context) }) { Text(tr("Language")) }
