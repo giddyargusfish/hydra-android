@@ -281,7 +281,7 @@ fun AddUrlDialog(
                     TextRow("Speed limit for this file (KB/s, empty = none)", limitKb, number = true) { limitKb = it.filter(Char::isDigit) }
                 }
                 if (effective == LinkType.FILE) {
-                    ChoiceRow("Connections", connections, listOf(0, 1, 2, 4, 8, 16, 32), { if (it == 0) tr("Default") + " (${settings.connections})" else "$it" }) { connections = it }
+                    ChoiceRow("Connections", connections, listOf(0, 1, 2, 4, 8, 16, 32, 64, 128, 256), { if (it == 0) tr("Default") + " (${settings.connections})" else "$it" }) { connections = it }
                     ChoiceRow("Checksum", algo, ChecksumAlgo.entries.toList(), { tr(it.label) }) { algo = it }
                     if (algo != ChecksumAlgo.NONE) TextRow("Expected digest (hex)", hex) { hex = it.trim() }
                     TextButton(enabled = url.isNotBlank() && !busy, onClick = {

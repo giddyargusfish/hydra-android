@@ -76,6 +76,11 @@ pub const HYDRA_JOB_CONFIG_VERSION: u32 = 1;
 /// Value indicating an indefinite wait for `hydra_event_wait`.
 pub const HYDRA_WAIT_FOREVER: u32 = u32::MAX;
 
+/// Highest per-job connection count the engine accepts, matching the desktop
+/// app's 1–256 range. Small objects are still split by size (256 KiB per
+/// connection) in the driver, so a high ceiling never over-partitions them.
+pub(crate) const MAX_CONNECTIONS_CEILING: u32 = 256;
+
 /// Library version string.
 ///
 /// `crates/hydra-ffi/Cargo.toml` is the single place this version is written;

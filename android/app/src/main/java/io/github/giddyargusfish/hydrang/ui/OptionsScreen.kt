@@ -197,10 +197,8 @@ private fun DownloadsTab(s: AppSettings, set: (AppSettings) -> Unit) {
 @Composable
 private fun ConnectionTab(manager: DownloadManager, s: AppSettings, set: (AppSettings) -> Unit) {
     SectionHeader("Connections")
-    ChoiceRow("Connections per download", s.connections, listOf(1, 2, 4, 8, 16, 32), { "$it" }) { set(s.copy(connections = it)) }
-    if (s.connections != manager.engineConnections) {
-        Text(tr("New downloads use this at once; the engine-wide ceiling changes the next time HydraNG starts."), style = MaterialTheme.typography.bodySmall)
-    }
+    ChoiceRow("Connections per download", s.connections, listOf(1, 2, 4, 8, 16, 32, 64, 128, 256), { "$it" }) { set(s.copy(connections = it)) }
+    Text(tr("Files are split by size (about 256 KB per connection), so small files use fewer."), style = MaterialTheme.typography.bodySmall)
     ChoiceRow("Automatic retries", s.maxRetries, listOf(0, 1, 3, 5, 8, 10, 20, 50), { "$it" }) { set(s.copy(maxRetries = it)) }
     var ua by remember { mutableStateOf(s.userAgent) }
     TextRow("User agent (empty = HydraNG's own)", ua) { ua = it }
