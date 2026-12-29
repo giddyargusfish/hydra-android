@@ -120,6 +120,8 @@ sealed class Screen {
     object Scheduler : Screen()
     object Logs : Screen()
     object About : Screen()
+    object YouTube : Screen()
+    object Notices : Screen()
 }
 
 enum class Group { ALL, UNFINISHED, FINISHED, QUEUE }
@@ -150,7 +152,9 @@ fun HydraAppUi(manager: DownloadManager, incoming: MutableState<Incoming?>, onFi
         Screen.Options -> OptionsScreen(manager, onOpen = { screen = it }) { screen = Screen.Main }
         Screen.Scheduler -> SchedulerScreen(manager) { screen = Screen.Main }
         Screen.Logs -> LogScreen { screen = Screen.Main }
-        Screen.About -> AboutScreen(manager) { screen = Screen.Main }
+        Screen.About -> AboutScreen(manager, onNotices = { screen = Screen.Notices }) { screen = Screen.Main }
+        Screen.YouTube -> YouTubeSettingsScreen(manager) { screen = Screen.Main }
+        Screen.Notices -> NoticesScreen { screen = Screen.About }
     }
 }
 
@@ -382,7 +386,19 @@ private fun MainScreen(
 
     when (val d = dialog) {
         null -> Unit
-        is Dialog.Add -> AddUrlDialog(manager, d.url, filter, onDismiss = { dialog = null }, onAdded = { onFirstDownload() })
+        is Dialog.Add -> AddUrlDialog(
+            manager, d.url, filter, onDismiss = { dialog = null }, onAdded = { onFirstDownload() },
+            onImportList = { text ->
+                if (text.trimStart().startsWith("{")) {
+                    scope.launch {
+                        val msg = withContext(Dispatchers.IO) { manager.importList(text) }
+                        snackbar.showSnackbar(msg)
+                    }
+                } else {
+                    dialog = Dialog.Batch(text)
+                }
+            },
+        )
         is Dialog.Batch -> BatchDialog(manager, d.text, filter, onDismiss = { dialog = null }, onAdded = { onFirstDownload() })
         is Dialog.Delete -> DeleteDialog(items.filter { it.id in d.ids }, onDismiss = { dialog = null }) { withFiles ->
             manager.remove(d.ids, withFiles)

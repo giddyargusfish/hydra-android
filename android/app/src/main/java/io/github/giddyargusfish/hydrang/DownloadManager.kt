@@ -201,6 +201,15 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
 
     private fun torrentRecheck(@Suppress("UNUSED_PARAMETER") id: Long) {}
 
+    private sealed class TorrentSource {
+        data class Link(val link: String) : TorrentSource()
+        data class Data(val file: File) : TorrentSource()
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    private fun addTorrentImpl(src: TorrentSource, startNow: Boolean, queue: String?, category: String?, description: String): AddResult =
+        AddResult.Failed("BitTorrent is not available in this build")
+
     init {
         loadMeta()
         video = VideoTasks(context, File(workDir, ".video"), this) { _settings.value }
@@ -360,6 +369,24 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
             AddResult.Added(id)
         }.getOrElse { AddResult.Failed(it.message ?: "Could not add the video") }
     }
+
+    /** What [LinkType.AUTO] resolves a link to. */
+    fun detectType(text: String): LinkType {
+        val t = text.trim()
+        return when {
+            VideoSites.isMagnet(t) || VideoSites.isTorrentUrl(t) -> LinkType.TORRENT
+            VideoSites.matches(t) -> LinkType.VIDEO
+            else -> LinkType.FILE
+        }
+    }
+
+    /** Adds a magnet link or an http(s) link to a .torrent file. */
+    fun addTorrentLink(link: String, startNow: Boolean, queue: String?, category: String?, description: String = ""): AddResult =
+        addTorrentImpl(TorrentSource.Link(link.trim()), startNow, queue, category, description)
+
+    /** Adds a .torrent file the user picked (copied into app storage first). */
+    fun addTorrentFile(file: File, startNow: Boolean, queue: String?, category: String?, description: String = ""): AddResult =
+        addTorrentImpl(TorrentSource.Data(file), startNow, queue, category, description)
 
     /** True for links yt-dlp should handle rather than a plain file download. */
     fun looksLikeVideoSite(url: String): Boolean = VideoSites.matches(url)

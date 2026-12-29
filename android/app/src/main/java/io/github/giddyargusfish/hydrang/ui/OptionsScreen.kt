@@ -138,6 +138,7 @@ private fun GeneralTab(s: AppSettings, set: (AppSettings) -> Unit, onOpen: (Scre
     SwitchRow("Offer to resume downloads after the phone restarts", s.resumeAfterReboot) { set(s.copy(resumeAfterReboot = it)) }
     SwitchRow("Offer links copied to the clipboard", s.watchClipboard, "When you open HydraNG with a link on the clipboard") { set(s.copy(watchClipboard = it)) }
     SwitchRow("Check for updates on startup", s.checkUpdates, "Asks GitHub for the newest HydraNG release") { set(s.copy(checkUpdates = it)) }
+    TextButton(onClick = { onOpen(Screen.YouTube) }) { Text(tr("YouTube and video sites")) }
     TextButton(onClick = { onOpen(Screen.About) }) { Text(tr("About HydraNG")) }
 }
 
