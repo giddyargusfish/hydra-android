@@ -252,7 +252,15 @@ pub(crate) fn save(engine: &Arc<Engine>) -> Result<(), Detail> {
                         .cfg
                         .source_plans
                         .iter()
-                        .map(|p| (p.priority, p.max_connections.unwrap_or(0).min(crate::MAX_CONNECTIONS_CEILING as usize) as u32))
+                        .map(|p| {
+                            (
+                                p.priority,
+                                p.max_connections
+                                    .unwrap_or(0)
+                                    .min(crate::MAX_CONNECTIONS_CEILING as usize)
+                                    as u32,
+                            )
+                        })
                         .collect(),
                     attested_size: job.cfg.attested_size,
                     // Bounded: the state file is rewritten on every autosave,
