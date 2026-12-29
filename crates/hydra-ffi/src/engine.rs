@@ -227,6 +227,15 @@ pub(crate) struct JobState {
     pub file_name: Option<String>,
     /// The URL actually being fetched, after redirects.
     pub resolved_url: Option<String>,
+    /// Size, `ETag` and `Last-Modified` of the object as last probed — weak
+    /// tags and dates included, unlike `validator`. What a replacement address
+    /// has to match before it may take over the partial data
+    /// (`hydra_job_set_url`).
+    pub fingerprint: Option<hya_net::relink::Fingerprint>,
+    /// A replacement for the first configured URL, set by `hydra_job_set_url`
+    /// after the new address proved it serves the same object. Mirrors after
+    /// the first are left as configured.
+    pub primary_url: Option<String>,
     pub output_path: String,
     pub error: Option<Detail>,
     pub stop: Stop,
@@ -251,6 +260,8 @@ impl JobState {
             validator: None,
             file_name: None,
             resolved_url: None,
+            fingerprint: None,
+            primary_url: None,
             output_path,
             error: None,
             stop: Stop::None,
@@ -315,6 +326,26 @@ impl std::fmt::Debug for Job {
 impl Job {
     pub(crate) fn lock(&self) -> MutexGuard<'_, JobState> {
         self.st.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The job's source list as it stands now: the configured URLs, with the
+    /// first replaced when `hydra_job_set_url` swapped in a fresh address.
+    pub(crate) fn urls(&self) -> Vec<String> {
+        let mut v = self.cfg.urls.clone();
+        if let Some(first) = self.lock().primary_url.clone() {
+            if let Some(slot) = v.first_mut() {
+                *slot = first;
+            }
+        }
+        v
+    }
+
+    /// The address the job fetches first. See [`Job::urls`].
+    pub(crate) fn primary_url(&self) -> String {
+        self.lock()
+            .primary_url
+            .clone()
+            .unwrap_or_else(|| self.cfg.urls[0].clone())
     }
 
     /// A copy of the current credentials.

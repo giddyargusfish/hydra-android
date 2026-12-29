@@ -2377,3 +2377,372 @@ fn an_oversized_metalink_file_is_refused_before_it_is_read() {
     assert!(doc.is_null());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// ------------------------------------------------- expired-link recovery
+
+const LAST_MODIFIED: &str = "Tue, 29 Dec 2026 10:00:00 GMT";
+
+fn set_url(h: &Harness, job: hydra_job_id_t, url: &str) -> hydra_error_code_t {
+    let c = CString::new(url).unwrap();
+    unsafe { hydra_job_set_url(h.engine, job, c.as_ptr()) }
+}
+
+fn snapshot_url(h: &Harness, job: hydra_job_id_t) -> String {
+    let mut s: hydra_job_snapshot_t = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { hydra_job_get_snapshot(h.engine, job, &mut s) },
+        hydra_error_code_t::HYDRA_OK
+    );
+    let url = unsafe { CStr::from_ptr(s.url.data) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { hydra_job_snapshot_free(&mut s) };
+    url
+}
+
+fn bytes_held(h: &Harness, job: hydra_job_id_t) -> u64 {
+    let mut p: hydra_progress_t = unsafe { std::mem::zeroed() };
+    unsafe { hydra_job_get_progress(h.engine, job, &mut p) };
+    p.bytes_downloaded
+}
+
+/// A job that has fetched part of `body` from a slow origin and is paused.
+///
+/// The origin is returned so the test decides when it goes away — which is how
+/// "the old link stopped working" is modelled.
+fn partial_job(
+    name: &str,
+    body: &[u8],
+    behaviour: Behaviour,
+) -> (Harness, hydra_job_id_t, support::Origin, std::path::PathBuf) {
+    let origin = serve(
+        body.to_vec(),
+        Behaviour {
+            delay_ms: 25,
+            chunk: 32 * 1024,
+            ..behaviour
+        },
+    );
+    let h = harness(name, false, |c| {
+        c.max_connections = 2;
+        c.adaptive_concurrency = 0;
+        c.progress_interval_ms = 20;
+    });
+    let out = h.dir.join("relink.bin");
+    let id = make_job(&h, &origin.url("/old/relink.bin?sig=1"), &out, |c| {
+        c.adaptive = 0;
+        c.max_connections = 2;
+    });
+    unsafe { hydra_job_start(h.engine, id) };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline && bytes_held(&h, id) <= 64 * 1024 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(bytes_held(&h, id) > 0, "transfer never started moving");
+    assert_eq!(
+        unsafe { hydra_job_pause(h.engine, id) },
+        hydra_error_code_t::HYDRA_OK
+    );
+    await_state(
+        &h,
+        id,
+        hydra_job_state_t::HYDRA_JOB_PAUSED,
+        Duration::from_secs(20),
+    );
+    let held = bytes_held(&h, id);
+    assert!(held > 0 && held < body.len() as u64, "paused at {held}");
+    (h, id, origin, out)
+}
+
+fn validators() -> Behaviour {
+    Behaviour {
+        etag: Some("\"obj-7\"".into()),
+        last_modified: Some(LAST_MODIFIED.into()),
+        ..Behaviour::default()
+    }
+}
+
+#[test]
+fn an_expired_link_fails_with_its_own_code() {
+    for status in [403u16, 410] {
+        let origin = serve(
+            make_body(4096),
+            Behaviour {
+                force_status: Some(status),
+                ..Behaviour::default()
+            },
+        );
+        let h = harness("expired", false, |c| c.max_retries = 3);
+        let id = make_job(&h, &origin.url("/f.bin"), &h.dir.join("f.bin"), |_| {});
+        unsafe { hydra_job_start(h.engine, id) };
+        let ev = await_terminal(&h, id, Duration::from_secs(60));
+        assert_eq!(ev.kind, hydra_event_type_t::HYDRA_EVENT_FAILED);
+        assert_eq!(
+            ev.error,
+            hydra_error_code_t::HYDRA_ERR_LINK_EXPIRED,
+            "HTTP {status} on the job's address is an expired link, not a network failure"
+        );
+        assert_eq!(ev.http_status, i32::from(status));
+    }
+    // A 404 is still a plain refusal: a fresh link is not the likely fix.
+    let origin = serve(
+        make_body(16),
+        Behaviour {
+            force_status: Some(404),
+            ..Behaviour::default()
+        },
+    );
+    let h = harness("not-expired", false, |c| c.max_retries = 0);
+    let id = make_job(&h, &origin.url("/f.bin"), &h.dir.join("f.bin"), |_| {});
+    unsafe { hydra_job_start(h.engine, id) };
+    let ev = await_terminal(&h, id, Duration::from_secs(60));
+    assert_ne!(ev.error, hydra_error_code_t::HYDRA_ERR_LINK_EXPIRED);
+}
+
+#[test]
+fn a_refused_link_can_be_replaced_before_anything_was_downloaded() {
+    let body = make_body(300 * 1024);
+    let origin = serve(
+        body.clone(),
+        Behaviour {
+            admit_only: Some("sig=fresh".into()),
+            ..Behaviour::default()
+        },
+    );
+    let h = harness("relink-empty", false, |c| c.max_retries = 0);
+    let out = h.dir.join("e.bin");
+    let id = make_job(&h, &origin.url("/e.bin?sig=stale"), &out, |_| {});
+    unsafe { hydra_job_start(h.engine, id) };
+    let ev = await_terminal(&h, id, Duration::from_secs(60));
+    assert_eq!(ev.error, hydra_error_code_t::HYDRA_ERR_LINK_EXPIRED);
+
+    let fresh = origin.url("/e.bin?sig=fresh");
+    assert_eq!(
+        set_url(&h, id, &fresh),
+        hydra_error_code_t::HYDRA_OK,
+        "{}",
+        last_error()
+    );
+    assert_eq!(snapshot_url(&h, id), fresh);
+    unsafe { hydra_job_start(h.engine, id) };
+    let ev = await_terminal(&h, id, Duration::from_secs(60));
+    assert_eq!(
+        ev.kind,
+        hydra_event_type_t::HYDRA_EVENT_COMPLETED,
+        "{}",
+        last_error()
+    );
+    assert_eq!(sha256(&std::fs::read(&out).unwrap()), sha256(&body));
+}
+
+#[test]
+fn a_matching_new_link_keeps_the_partial_data_and_finishes_the_object() {
+    let body = make_body(2 * 1024 * 1024);
+    let (h, id, old, out) = partial_job("relink-match", &body, validators());
+    let held = bytes_held(&h, id);
+    drop(old); // the old address is gone for good
+
+    let new = serve(body.clone(), validators());
+    let fresh = new.url("/new/relink.bin?sig=2");
+    assert_eq!(
+        set_url(&h, id, &fresh),
+        hydra_error_code_t::HYDRA_OK,
+        "{}",
+        last_error()
+    );
+    assert_eq!(snapshot_url(&h, id), fresh);
+    assert_eq!(
+        bytes_held(&h, id),
+        held,
+        "replacing the address must not touch the range map"
+    );
+
+    assert_eq!(
+        unsafe { hydra_job_resume(h.engine, id) },
+        hydra_error_code_t::HYDRA_OK
+    );
+    let ev = await_terminal(&h, id, Duration::from_secs(120));
+    assert_eq!(
+        ev.kind,
+        hydra_event_type_t::HYDRA_EVENT_COMPLETED,
+        "{}",
+        last_error()
+    );
+    assert_eq!(sha256(&std::fs::read(&out).unwrap()), sha256(&body));
+}
+
+/// Every refusal leaves the job exactly as it was.
+fn assert_refused(
+    h: &Harness,
+    id: hydra_job_id_t,
+    url: &str,
+    held: u64,
+    old_url: &str,
+    want: &str,
+) {
+    assert_eq!(
+        set_url(h, id, url),
+        hydra_error_code_t::HYDRA_ERR_VERIFICATION
+    );
+    let why = last_error();
+    assert!(why.contains(want), "unexpected reason: {why}");
+    assert!(
+        why.contains("kept"),
+        "the reason should say the data was kept: {why}"
+    );
+    assert_eq!(snapshot_url(h, id), old_url, "the address must not change");
+    assert_eq!(bytes_held(h, id), held, "the range map must not change");
+    let mut st = hydra_job_state_t::HYDRA_JOB_CREATED;
+    unsafe { hydra_job_get_state(h.engine, id, &mut st) };
+    assert_eq!(st, hydra_job_state_t::HYDRA_JOB_PAUSED);
+}
+
+#[test]
+fn a_new_link_of_a_different_size_is_refused() {
+    let body = make_body(2 * 1024 * 1024);
+    let (h, id, old, _out) = partial_job("relink-size", &body, validators());
+    let old_url = snapshot_url(&h, id);
+    let held = bytes_held(&h, id);
+    drop(old);
+    let mut other = body.clone();
+    other.push(0);
+    let new = serve(other, validators());
+    assert_refused(&h, id, &new.url("/x.bin"), held, &old_url, "bytes");
+}
+
+#[test]
+fn a_new_link_with_a_different_etag_or_date_is_refused() {
+    let body = make_body(2 * 1024 * 1024);
+    let (h, id, old, _out) = partial_job("relink-etag", &body, validators());
+    let old_url = snapshot_url(&h, id);
+    let held = bytes_held(&h, id);
+    drop(old);
+    let etag = serve(
+        body.clone(),
+        Behaviour {
+            etag: Some("\"obj-8\"".into()),
+            ..validators()
+        },
+    );
+    assert_refused(&h, id, &etag.url("/x.bin"), held, &old_url, "ETag");
+    let date = serve(
+        body.clone(),
+        Behaviour {
+            last_modified: Some("Wed, 30 Dec 2026 10:00:00 GMT".into()),
+            ..validators()
+        },
+    );
+    assert_refused(&h, id, &date.url("/x.bin"), held, &old_url, "modified");
+}
+
+#[test]
+fn a_new_link_missing_a_validator_the_original_had_is_refused() {
+    let body = make_body(2 * 1024 * 1024);
+    let (h, id, old, _out) = partial_job("relink-missing", &body, validators());
+    let old_url = snapshot_url(&h, id);
+    let held = bytes_held(&h, id);
+    drop(old);
+    let bare = serve(
+        body.clone(),
+        Behaviour {
+            validator: false,
+            last_modified: Some(LAST_MODIFIED.into()),
+            ..Behaviour::default()
+        },
+    );
+    assert_refused(&h, id, &bare.url("/x.bin"), held, &old_url, "ETag");
+}
+
+#[test]
+fn without_original_validators_a_matching_size_is_enough() {
+    let body = make_body(2 * 1024 * 1024);
+    let plain = Behaviour {
+        validator: false,
+        ..Behaviour::default()
+    };
+    let (h, id, old, out) = partial_job("relink-sizeonly", &body, plain);
+    drop(old);
+    let new = serve(body.clone(), validators());
+    assert_eq!(
+        set_url(&h, id, &new.url("/y.bin")),
+        hydra_error_code_t::HYDRA_OK,
+        "{}",
+        last_error()
+    );
+    unsafe { hydra_job_resume(h.engine, id) };
+    let ev = await_terminal(&h, id, Duration::from_secs(120));
+    assert_eq!(ev.kind, hydra_event_type_t::HYDRA_EVENT_COMPLETED);
+    assert_eq!(sha256(&std::fs::read(&out).unwrap()), sha256(&body));
+}
+
+#[test]
+fn set_url_refuses_bad_input_and_active_jobs() {
+    let body = make_body(2 * 1024 * 1024);
+    let origin = serve(
+        body,
+        Behaviour {
+            delay_ms: 25,
+            chunk: 32 * 1024,
+            ..Behaviour::default()
+        },
+    );
+    let h = harness("relink-args", false, |_| {});
+    let id = make_job(&h, &origin.url("/a.bin"), &h.dir.join("a.bin"), |_| {});
+    assert_eq!(
+        unsafe { hydra_job_set_url(h.engine, id, ptr::null()) },
+        hydra_error_code_t::HYDRA_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        set_url(&h, id, "not a url"),
+        hydra_error_code_t::HYDRA_ERR_INVALID_URL
+    );
+    assert_eq!(
+        set_url(&h, 9999, &origin.url("/a.bin")),
+        hydra_error_code_t::HYDRA_ERR_NOT_FOUND
+    );
+    assert_eq!(
+        unsafe { hydra_job_set_url(ptr::null_mut(), id, ptr::null()) },
+        hydra_error_code_t::HYDRA_ERR_INVALID_ARGUMENT
+    );
+    unsafe { hydra_job_start(h.engine, id) };
+    await_state(
+        &h,
+        id,
+        hydra_job_state_t::HYDRA_JOB_DOWNLOADING,
+        Duration::from_secs(20),
+    );
+    assert_eq!(
+        set_url(&h, id, &origin.url("/b.bin")),
+        hydra_error_code_t::HYDRA_ERR_INVALID_STATE
+    );
+}
+
+#[test]
+fn a_replaced_link_survives_a_restart() {
+    let body = make_body(300 * 1024);
+    let origin = serve(
+        body,
+        Behaviour {
+            admit_only: Some("sig=fresh".into()),
+            ..Behaviour::default()
+        },
+    );
+    let fresh = origin.url("/r.bin?sig=fresh");
+    let h = harness("relink-persist", true, |c| c.max_retries = 0);
+    let id = make_job(
+        &h,
+        &origin.url("/r.bin?sig=stale"),
+        &h.dir.join("r.bin"),
+        |_| {},
+    );
+    unsafe { hydra_job_start(h.engine, id) };
+    await_terminal(&h, id, Duration::from_secs(60));
+    assert_eq!(set_url(&h, id, &fresh), hydra_error_code_t::HYDRA_OK);
+    assert_eq!(
+        unsafe { hydra_engine_snapshot(h.engine) },
+        hydra_error_code_t::HYDRA_OK
+    );
+    let state = std::fs::read_to_string(h.dir.join("state.json")).unwrap();
+    assert!(state.contains("sig=fresh"), "{state}");
+    assert!(!state.contains("sig=stale"), "{state}");
+}

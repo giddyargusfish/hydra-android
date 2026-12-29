@@ -471,8 +471,16 @@ async fn resolve_one(
             }
         }
         if let Some(why) = p.refusal() {
+            // A signed link whose window closed, or a revoked share link, is
+            // its own kind of failure: retrying is refused the same way, and
+            // the fix is a fresh address for the same object.
+            let code = if hya_net::relink::is_expired(p.status, Some(&why)) {
+                E::HYDRA_ERR_LINK_EXPIRED
+            } else {
+                E::HYDRA_ERR_NETWORK
+            };
             return Err(Detail {
-                code: E::HYDRA_ERR_NETWORK as u32,
+                code: code as u32,
                 os_error: 0,
                 http_status: p.status as i32,
                 message: format!("{why} for {}", u.host),
@@ -496,6 +504,52 @@ async fn resolve_one(
         message: format!("more than {MAX_REDIRECTS} redirects"),
         ..Default::default()
     })
+}
+
+/// Probe `raw` and decide whether it may take over `job`'s partial data.
+///
+/// The candidate is probed exactly as a transfer would probe it — the job's
+/// headers, credentials, proxy and redirect handling — so a link that only
+/// works with the job's cookie or referer is judged with them. It is accepted
+/// only when [`hya_net::relink::check_replacement`] says the object behind it
+/// is the one the partial data was recorded against.
+///
+/// Returns the address to adopt: the one the caller gave, not the redirect
+/// target, so a redirector that hands out short-lived final URLs is asked
+/// again on every attempt.
+pub(crate) async fn validate_replacement(
+    engine: &Arc<Engine>,
+    job: &Arc<Job>,
+    raw: &str,
+) -> Result<String, Detail> {
+    let conn = engine.connector(job.cfg.proxy.as_ref())?;
+    let creds = job.creds();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let r = resolve_one(engine, job, &conn, raw, &creds, &cancel)
+        .await
+        .map_err(|d| Detail {
+            message: format!("the new link could not be used: {}", d.message),
+            ..d
+        })?;
+    let candidate = hya_net::relink::Fingerprint::from_probe(&r.probe);
+    let (original, has_data) = {
+        let g = job.lock();
+        let mut fp = g.fingerprint.clone().unwrap_or_default();
+        if fp.size.is_none() {
+            fp.size = g.size;
+        }
+        (fp, !g.held.is_empty())
+    };
+    hya_net::relink::check_replacement(&original, &candidate, has_data).map_err(|m| Detail {
+        code: E::HYDRA_ERR_VERIFICATION as u32,
+        os_error: 0,
+        http_status: i32::from(r.probe.status),
+        message: format!(
+            "the new link does not point at the same file, so it was not used and the \
+             partial download was kept: {m}"
+        ),
+    })?;
+    Ok(raw.to_string())
 }
 
 /// One end-to-end attempt: resolve, choose a strategy, transfer.
@@ -523,7 +577,7 @@ async fn attempt_transfer(
 
     // FTP first: range preemption costs control-channel round trips HTTP pays
     // nothing for, so the object streams sequentially from one connection.
-    if Url::parse(&job.cfg.urls[0])
+    if Url::parse(&job.primary_url())
         .map(|u| u.is_ftp())
         .unwrap_or(false)
     {
@@ -534,7 +588,8 @@ async fn attempt_transfer(
     // before the first byte, and on mobile those round trips are the long ones.
     let gate = Arc::new(tokio::sync::Semaphore::new(PROBE_FANOUT));
     let mut set = tokio::task::JoinSet::new();
-    for (i, raw) in job.cfg.urls.iter().enumerate() {
+    let urls = job.urls();
+    for (i, raw) in urls.iter().enumerate() {
         let (engine, job, conn, creds, cancel, gate) = (
             engine.clone(),
             job.clone(),
@@ -614,6 +669,7 @@ async fn attempt_transfer(
         let prev = (g.size, g.validator.take());
         g.size = known_size;
         g.validator = validator.clone();
+        g.fingerprint = Some(hya_net::relink::Fingerprint::from_probe(&primary.probe));
         g.file_name = file_name;
         g.resolved_url = Some(format!(
             "{}://{}{}",
@@ -696,9 +752,7 @@ async fn attempt_transfer(
         usable
             .iter()
             .map(|r| {
-                job.cfg
-                    .urls
-                    .iter()
+                urls.iter()
                     .position(|u| u == &r.requested)
                     .and_then(|i| job.cfg.source_plans.get(i).copied())
                     .unwrap_or_default()
@@ -1285,7 +1339,8 @@ async fn ftp_transfer(
 ) -> Result<(), Detail> {
     use hya_net::scheme::Endpoint;
 
-    let u = Url::parse(&job.cfg.urls[0]).map_err(|e| Detail {
+    let primary = job.primary_url();
+    let u = Url::parse(&primary).map_err(|e| Detail {
         code: E::HYDRA_ERR_INVALID_URL as u32,
         message: e,
         ..Default::default()
@@ -1318,7 +1373,7 @@ async fn ftp_transfer(
         g.size = Some(size);
         g.validator = None;
         g.file_name = u.file_name();
-        g.resolved_url = Some(job.cfg.urls[0].clone());
+        g.resolved_url = Some(primary.clone());
         g.progress.total_bytes = size;
         prev
     };
@@ -1342,7 +1397,7 @@ async fn ftp_transfer(
         g.progress.active_connections = 1;
         g.progress.active_sources = 1;
         g.sources = vec![SourceStat {
-            url: job.cfg.urls[0].clone(),
+            url: primary.clone(),
             active: true,
             conns: 1,
             ..SourceStat::default()

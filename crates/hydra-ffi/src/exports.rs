@@ -1372,6 +1372,137 @@ pub unsafe extern "C" fn hydra_job_set_output_path(
     })
 }
 
+/// Replace a job's address with a fresh link to the same object, keeping the
+/// data already downloaded.
+///
+/// For a link that stopped working part-way — a signed CDN URL past its
+/// window, a share link that was re-issued — which typically ends the job with
+/// `HYDRA_ERR_LINK_EXPIRED`. The new address is probed before anything changes
+/// (with the job's own headers, credentials and proxy), and accepted only when
+/// it proves it serves the same object:
+///
+/// * its size equals the size the partial data was recorded against, and
+/// * for each of `ETag` and `Last-Modified` the original response carried, the
+///   new one carries the same value (a `W/` marker alone is not a difference).
+///
+/// A validator the original never sent is not required. If the original size
+/// was never learned and data is already on disk, nothing proves the two are
+/// the same object and the link is refused.
+///
+/// On refusal the job is left exactly as it was — address, range map and file
+/// — and the call returns `HYDRA_ERR_VERIFICATION` (a different object),
+/// `HYDRA_ERR_LINK_EXPIRED` (the new link is refused too), a transport code
+/// (the new link could not be reached) or `HYDRA_ERR_INVALID_URL`; the detail
+/// in `hydra_last_error` says which check failed. On success the first source
+/// is replaced (mirrors after it are untouched), the change is persisted, and
+/// the job keeps its state: call `hydra_job_start` (or `hydra_job_resume` from
+/// paused) to continue from the range map.
+///
+/// Legal only from `HYDRA_JOB_CREATED`, `HYDRA_JOB_PAUSED`,
+/// `HYDRA_JOB_FAILED` and `HYDRA_JOB_CANCELLED`; an active job returns
+/// `HYDRA_ERR_INVALID_STATE`. `http://` and `https://` only: an FTP job
+/// returns `HYDRA_ERR_UNSUPPORTED`. Credentials in the URL's userinfo are
+/// moved into the job's login, never stored in the address.
+///
+/// Thread-safe. Blocking (one probe, redirects followed). Allocates internally.
+///
+/// # Safety
+///
+/// `engine` must be valid and `url` must be a NUL-terminated UTF-8 string valid
+/// for this call.
+#[no_mangle]
+pub unsafe extern "C" fn hydra_job_set_url(
+    engine: *mut hydra_engine_t,
+    job_id: hydra_job_id_t,
+    url: *const c_char,
+) -> hydra_error_code_t {
+    shield(|| {
+        // SAFETY: caller's contract.
+        let eng = match unsafe { live(engine) } {
+            Ok(e) => e.clone(),
+            Err(e) => return e,
+        };
+        let job = match job_of(&eng, job_id) {
+            Ok(j) => j,
+            Err(e) => return e,
+        };
+        // SAFETY: caller's contract.
+        let raw = match unsafe { mem::cstr_req(url) } {
+            Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+            _ => {
+                return err::set(
+                    E::HYDRA_ERR_INVALID_ARGUMENT,
+                    "url is NULL, empty, or not valid UTF-8",
+                )
+            }
+        };
+        let parsed = match crate::url::Url::parse(&raw) {
+            Ok(u) => u,
+            Err(e) => return err::set(E::HYDRA_ERR_INVALID_URL, e),
+        };
+        if parsed.is_ftp() || crate::url::Url::parse(&job.primary_url()).is_ok_and(|u| u.is_ftp()) {
+            return err::set(
+                E::HYDRA_ERR_UNSUPPORTED,
+                "replacing the address of an ftp:// job is not supported",
+            );
+        }
+        let not_active = |g: &crate::engine::JobState| -> Result<(), hydra_error_code_t> {
+            if g.is_running() {
+                return Err(err::set(
+                    E::HYDRA_ERR_INVALID_STATE,
+                    format!("job {job_id} is active; pause it before replacing its address"),
+                ));
+            }
+            if g.state == S::HYDRA_JOB_COMPLETED as u32 {
+                return Err(err::set(
+                    E::HYDRA_ERR_INVALID_STATE,
+                    format!("job {job_id} has already completed"),
+                ));
+            }
+            Ok(())
+        };
+        if let Err(e) = not_active(&job.lock()) {
+            return e;
+        }
+        if let Some(user) = &parsed.user {
+            if job.creds().username.is_none() {
+                job.set_creds(Creds {
+                    username: Some(user.clone()),
+                    password: parsed.pass.clone(),
+                });
+            }
+        }
+        let redacted = parsed.redacted();
+        let rt = eng.rt.clone();
+        let res = std::thread::scope(|s| {
+            s.spawn(|| rt.block_on(driver::validate_replacement(&eng, &job, &redacted)))
+                .join()
+        });
+        let adopted = match res {
+            Ok(Ok(u)) => u,
+            Ok(Err(d)) => return fail(d),
+            Err(_) => return err::set(E::HYDRA_ERR_INTERNAL, "address probe panicked"),
+        };
+        {
+            let mut g = job.lock();
+            // Re-checked: the job may have been started while the probe ran.
+            if let Err(e) = not_active(&g) {
+                return e;
+            }
+            g.primary_url = Some(adopted);
+            g.resolved_url = None;
+        }
+        crate::log::log_at!(
+            eng,
+            hydra_log_level_t::HYDRA_LOG_INFO,
+            "job {}: address replaced; the partial data was kept",
+            job.id
+        );
+        persist::autosave(&eng);
+        E::HYDRA_OK
+    })
+}
+
 /// Change a job's rate ceiling, in bytes per second. 0 = unlimited.
 ///
 /// Applies immediately, including to a transfer already running that started
@@ -1508,7 +1639,12 @@ pub unsafe extern "C" fn hydra_job_get_snapshot(
             state: err::to_state(g.state),
             error_code: err::to_code(g.error.as_ref().map(|e| e.code).unwrap_or(0)),
             progress: g.progress,
-            url: mem::string_out(g.resolved_url.as_deref().unwrap_or(&job.cfg.urls[0])),
+            url: mem::string_out(
+                g.resolved_url
+                    .as_deref()
+                    .or(g.primary_url.as_deref())
+                    .unwrap_or(&job.cfg.urls[0]),
+            ),
             output_path: mem::string_out(&g.output_path),
             file_name: mem::string_out(g.file_name.as_deref().unwrap_or("")),
             error_message: mem::string_out(

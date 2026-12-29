@@ -81,6 +81,13 @@ object HydraNative {
     /** Moves a job's output; only while it is not running. */
     external fun jobSetOutputPath(engine: Long, job: Long, path: String)
 
+    /**
+     * Replaces a stopped job's address with a fresh link to the same file,
+     * keeping the partial data. Blocking (probes the link). Throws when the
+     * new link is not provably the same file (size, ETag, Last-Modified).
+     */
+    external fun jobSetUrl(engine: Long, job: Long, url: String)
+
     /** One tab-separated line per source: url, bytes, bps, latencyUs, connections, errors, active. */
     external fun jobSources(engine: Long, job: Long): Array<String>
 

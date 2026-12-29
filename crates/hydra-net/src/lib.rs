@@ -57,6 +57,7 @@ pub mod origin;
 pub mod parity;
 pub mod polite;
 pub mod redirect;
+pub mod relink;
 pub mod scheme;
 pub mod signed;
 pub mod socks;

@@ -5,6 +5,12 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Android 14+: the download service runs as specialUse (no daily time cap). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Keep transfers going with the screen off, and the Wi-Fi radio out of power save,
+         only while downloads are active. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Queue scheduler: exact start/stop times when the user grants
          "Alarms & reminders"; inexact fallback otherwise. -->
@@ -68,10 +74,18 @@
             </intent-filter>
         </activity>
 
+        <!-- specialUse on Android 14+ avoids Android 15's six-hour daily cap on
+             dataSync services; dataSync remains the type on Android 10-13.
+             HydraNG is not distributed through Google Play, so the Play review of
+             specialUse does not apply. -->
         <service
             android:name=".DownloadService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="dataSync|specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-initiated downloads of large files (HTTP, FTP, BitTorrent) that must keep running with the screen off until they finish; the user can pause or stop them at any time from the notification." />
+        </service>
 
         <receiver
             android:name=".ActionReceiver"

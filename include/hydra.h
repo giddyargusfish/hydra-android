@@ -342,6 +342,13 @@ enum hydra_error_code_t
    * Internal engine error or caught panic.
    */
   HYDRA_ERR_INTERNAL = 20,
+  /**
+   * The server stopped admitting the job's address (`403`, `410`, or an
+   * error body saying the link expired). The partial data is kept; supply a
+   * fresh address for the same object with `hydra_job_set_url` and start
+   * the job again.
+   */
+  HYDRA_ERR_LINK_EXPIRED = 21,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -2091,6 +2098,51 @@ HYDRA_API
 hydra_error_code_t hydra_job_set_output_path(hydra_engine_t *engine,
                                              hydra_job_id_t job_id,
                                              const char *path);
+
+/**
+ * Replace a job's address with a fresh link to the same object, keeping the
+ * data already downloaded.
+ *
+ * For a link that stopped working part-way — a signed CDN URL past its
+ * window, a share link that was re-issued — which typically ends the job with
+ * `HYDRA_ERR_LINK_EXPIRED`. The new address is probed before anything changes
+ * (with the job's own headers, credentials and proxy), and accepted only when
+ * it proves it serves the same object:
+ *
+ * * its size equals the size the partial data was recorded against, and
+ * * for each of `ETag` and `Last-Modified` the original response carried, the
+ *   new one carries the same value (a `W/` marker alone is not a difference).
+ *
+ * A validator the original never sent is not required. If the original size
+ * was never learned and data is already on disk, nothing proves the two are
+ * the same object and the link is refused.
+ *
+ * On refusal the job is left exactly as it was — address, range map and file
+ * — and the call returns `HYDRA_ERR_VERIFICATION` (a different object),
+ * `HYDRA_ERR_LINK_EXPIRED` (the new link is refused too), a transport code
+ * (the new link could not be reached) or `HYDRA_ERR_INVALID_URL`; the detail
+ * in `hydra_last_error` says which check failed. On success the first source
+ * is replaced (mirrors after it are untouched), the change is persisted, and
+ * the job keeps its state: call `hydra_job_start` (or `hydra_job_resume` from
+ * paused) to continue from the range map.
+ *
+ * Legal only from `HYDRA_JOB_CREATED`, `HYDRA_JOB_PAUSED`,
+ * `HYDRA_JOB_FAILED` and `HYDRA_JOB_CANCELLED`; an active job returns
+ * `HYDRA_ERR_INVALID_STATE`. `http://` and `https://` only: an FTP job
+ * returns `HYDRA_ERR_UNSUPPORTED`. Credentials in the URL's userinfo are
+ * moved into the job's login, never stored in the address.
+ *
+ * Thread-safe. Blocking (one probe, redirects followed). Allocates internally.
+ *
+ * # Safety
+ *
+ * `engine` must be valid and `url` must be a NUL-terminated UTF-8 string valid
+ * for this call.
+ */
+HYDRA_API
+hydra_error_code_t hydra_job_set_url(hydra_engine_t *engine,
+                                     hydra_job_id_t job_id,
+                                     const char *url);
 
 /**
  * Change a job's rate ceiling, in bytes per second. 0 = unlimited.

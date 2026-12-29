@@ -43,6 +43,11 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    testOptions {
+        // android.jar stubs return defaults instead of throwing in JVM unit tests.
+        unitTests.isReturnDefaultValues = true
+    }
+
     buildFeatures {
         compose = true
         buildConfig = true
@@ -94,4 +99,6 @@ dependencies {
     implementation(libs.libtorrent4j.android.arm)
     implementation(libs.libtorrent4j.android.x8664)
     debugImplementation(libs.androidx.compose.ui.tooling)
+    // Plain JVM unit tests for the pure logic (retry backoff, pause reasons).
+    testImplementation(libs.junit)
 }

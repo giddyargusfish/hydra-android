@@ -2086,9 +2086,15 @@ pub(crate) async fn fetch_range<C: Connector>(
             ));
         }
         other => {
+            // Typed, so a caller can tell an address that stopped admitting us
+            // (403/410 on a signed link) from a server misbehaving, without
+            // parsing this message. See `relink::status_of`.
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("unexpected status {other} for a range request"),
+                crate::relink::StatusError {
+                    status: other,
+                    message: format!("unexpected status {other} for a range request"),
+                },
             ));
         }
     }

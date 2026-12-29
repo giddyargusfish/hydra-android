@@ -90,6 +90,11 @@ pub enum hydra_error_code_t {
     HYDRA_ERR_SHUTDOWN = 19,
     /// Internal engine error or caught panic.
     HYDRA_ERR_INTERNAL = 20,
+    /// The server stopped admitting the job's address (`403`, `410`, or an
+    /// error body saying the link expired). The partial data is kept; supply a
+    /// fresh address for the same object with `hydra_job_set_url` and start
+    /// the job again.
+    HYDRA_ERR_LINK_EXPIRED = 21,
 }
 
 /// Detailed error container with OS and HTTP status metadata.

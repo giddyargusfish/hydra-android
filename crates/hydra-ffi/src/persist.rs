@@ -90,6 +90,12 @@ struct JobRecord {
     file_name: Option<String>,
     #[serde(default)]
     resolved_url: Option<String>,
+    /// The object's `ETag` and `Last-Modified` as last probed, weak or not:
+    /// what a replacement address must match (`hydra_job_set_url`).
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    last_modified: Option<String>,
     #[serde(default)]
     held: Vec<(u64, u64)>,
     #[serde(default)]
@@ -219,6 +225,7 @@ pub(crate) fn save(engine: &Arc<Engine>) -> Result<(), Detail> {
             .into_iter()
             .map(|job| {
                 let creds = job.creds();
+                let urls = job.urls();
                 let g = job.lock();
                 let (kept, withheld): (Vec<_>, Vec<_>) =
                     job.cfg.headers.iter().cloned().partition(|(n, _)| {
@@ -226,7 +233,9 @@ pub(crate) fn save(engine: &Arc<Engine>) -> Result<(), Detail> {
                     });
                 JobRecord {
                     id: job.id,
-                    urls: job.cfg.urls.clone(),
+                    // The live list: a replacement address from
+                    // `hydra_job_set_url` is what a restored job must use.
+                    urls,
                     output_path: g.output_path.clone(),
                     headers: kept,
                     withheld_headers: withheld.into_iter().map(|(n, _)| n).collect(),
@@ -288,6 +297,8 @@ pub(crate) fn save(engine: &Arc<Engine>) -> Result<(), Detail> {
                     validator: g.validator.clone(),
                     file_name: g.file_name.clone(),
                     resolved_url: g.resolved_url.clone(),
+                    etag: g.fingerprint.as_ref().and_then(|f| f.etag.clone()),
+                    last_modified: g.fingerprint.as_ref().and_then(|f| f.last_modified.clone()),
                     held: g.held.clone(),
                     created_at_ms: g.created_at_ms,
                     started_at_ms: g.started_at_ms,
@@ -461,6 +472,13 @@ pub(crate) fn restore(engine: &Arc<Engine>) -> Result<usize, Detail> {
         g.validator = r.validator;
         g.file_name = r.file_name;
         g.resolved_url = r.resolved_url;
+        if r.size.is_some() || r.etag.is_some() || r.last_modified.is_some() {
+            g.fingerprint = Some(hya_net::relink::Fingerprint {
+                size: r.size,
+                etag: r.etag,
+                last_modified: r.last_modified,
+            });
+        }
         g.held = normalize_held(r.held, r.size);
         g.created_at_ms = r.created_at_ms;
         g.started_at_ms = r.started_at_ms;

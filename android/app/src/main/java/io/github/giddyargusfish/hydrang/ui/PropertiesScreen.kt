@@ -72,6 +72,7 @@ fun PropertiesScreen(manager: DownloadManager, id: Long, onBack: () -> Unit) {
     var description by remember(id) { mutableStateOf(item.meta.description) }
     var renaming by remember { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
     var algo by remember(id) { mutableStateOf(runCatching { ChecksumAlgo.valueOf(item.meta.checksumAlgo) }.getOrDefault(ChecksumAlgo.SHA256).let { if (it.javaName == null) ChecksumAlgo.SHA256 else it }) }
     var expected by remember(id) { mutableStateOf(item.meta.checksumHex) }
     var hashing by remember { mutableStateOf<Long?>(null) }
@@ -116,6 +117,10 @@ fun PropertiesScreen(manager: DownloadManager, id: Long, onBack: () -> Unit) {
                 }
                 OutlinedButton(onClick = { shareFile(context, item) }) { Text(tr("Share")) }
                 OutlinedButton(onClick = { copyText(context, "URL", item.url) }) { Text(tr("Copy address")) }
+                if (item.kind == io.github.giddyargusfish.hydrang.JobKind.HTTP && !item.isFinished) {
+                    if (item.linkExpired) Button(onClick = { refreshing = true }) { Text(tr("Refresh address")) }
+                    else OutlinedButton(onClick = { refreshing = true }) { Text(tr("Refresh address")) }
+                }
                 OutlinedButton(onClick = { manager.redownload(id) }) { Text(tr("Redownload")) }
                 OutlinedButton(onClick = { renaming = item.fileName }) { Text(tr("Move/Rename")) }
                 OutlinedButton(onClick = { deleting = true }) { Text(tr("Delete")) }
@@ -251,6 +256,9 @@ fun PropertiesScreen(manager: DownloadManager, id: Long, onBack: () -> Unit) {
             },
             confirmButton = { TextButton(onClick = { zipEntries = null }) { Text(tr("Close")) } },
         )
+    }
+    if (refreshing) {
+        RefreshAddressDialog(manager, item, "", onDismiss = { refreshing = false }) {}
     }
     if (deleting) {
         DeleteDialog(listOf(item), onDismiss = { deleting = false }) { withFiles ->

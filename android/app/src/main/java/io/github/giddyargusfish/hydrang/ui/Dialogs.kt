@@ -538,3 +538,80 @@ fun MessageDialog(title: String, text: String, url: String?, onDismiss: () -> Un
         dismissButton = { if (url != null) TextButton(onClick = onDismiss) { Text(tr("Later")) } },
     )
 }
+
+/**
+ * "Refresh address": give a stopped download a fresh link to the same file.
+ *
+ * The engine probes the new link and accepts it only if the file size (and
+ * the original's ETag / Last-Modified, when it had them) match, so what is
+ * already downloaded is kept and continued. A refused link leaves the
+ * download untouched and the reason is shown here.
+ */
+@Composable
+fun RefreshAddressDialog(
+    manager: DownloadManager,
+    item: DownloadItem,
+    initialUrl: String,
+    onDismiss: () -> Unit,
+    onAccepted: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var url by remember { mutableStateOf(initialUrl.ifBlank { clipboardUrl(context)?.takeIf { it != item.url } ?: "" }) }
+    var busy by remember { mutableStateOf(false) }
+    var problem by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text(tr("Refresh address")) },
+        text = {
+            Column {
+                Text(
+                    tr(if (item.linkExpired) "The link for this download expired." else "Give this download a new link to the same file."),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(item.fileName, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                if (item.downloaded > 0) {
+                    Text(
+                        tr("Already downloaded") + ": " + formatBytes(item.downloaded) +
+                            (if (item.total > 0) " / " + formatBytes(item.total) else ""),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+                androidx.compose.material3.OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it; problem = null },
+                    label = { Text(tr("New address")) },
+                    singleLine = true,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                TextButton(enabled = !busy, onClick = { clipboardUrl(context)?.let { url = it; problem = null } }) {
+                    Text(tr("Paste from clipboard"))
+                }
+                Text(
+                    tr("It is checked first: only a link to the same file (same size, and same ETag / date when the server sent them) is accepted, so nothing downloaded is lost."),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                problem?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            }
+        },
+        confirmButton = {
+            Button(enabled = !busy && url.isNotBlank(), onClick = {
+                busy = true
+                problem = null
+                scope.launch {
+                    val err = withContext(Dispatchers.IO) { manager.refreshAddress(item.id, url) }
+                    busy = false
+                    if (err == null) {
+                        onAccepted()
+                        onDismiss()
+                    } else {
+                        problem = err
+                    }
+                }
+            }) { Text(tr(if (busy) "Checking…" else "Check and continue")) }
+        },
+        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text(tr("Cancel")) } },
+    )
+}

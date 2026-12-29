@@ -107,6 +107,9 @@ jobs:
       - name: Build debug APK
         run: gradle -p android :app:assembleDebug --stacktrace
 
+      - name: Kotlin unit tests
+        run: gradle -p android :app:testDebugUnitTest --stacktrace
+
       # One universal APK (all ABIs HydraNG ships), as Giddy decided 2026-12-29.
       - name: Report APK size and ABIs
         id: apk

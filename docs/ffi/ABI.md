@@ -296,6 +296,14 @@ message, errno, HTTP status — is in a **thread-local** slot readable with
 `hydra_last_error()`, cleared at the start of every call. Branch on the code;
 never parse the message.
 
+`HYDRA_ERR_LINK_EXPIRED` (appended within ABI 1) means the server stopped
+admitting the job's address — `403`, `410`, or an error body saying the link
+expired — typically a signed URL past its window. It is not retried
+automatically: the same request is refused the same way. The range map is
+kept; hand the job a fresh address for the same object with
+`hydra_job_set_url` and start it again. Code written against an older header
+sees it as an unknown code and should treat it like any other failure.
+
 `HYDRA_ERR_AGAIN` is not a failure. It means "nothing to report right now", and
 the non-blocking event calls return it constantly — as does a
 `hydra_event_wait` that `hydra_event_wake` released. Use `HYDRA_IS_ERROR()`
@@ -722,6 +730,7 @@ other than a lock held briefly by another hydra call.
 | `hydra_job_remove` | Forget a job and its persisted record. | Not while running; never touches the file. |
 | `hydra_job_set_credentials` | Set or clear the login. | Next attempt; for restored jobs. |
 | `hydra_job_set_output_path` | Re-aim the destination. | Not while active. |
+| `hydra_job_set_url` | Swap in a fresh link to the same object, keeping the partial data. | Blocking (one probe); not while active; refused unless size and the original's `ETag`/`Last-Modified` match. |
 | `hydra_job_set_max_bytes_per_second` | The job's own rate ceiling. | Live; 0 = none. |
 | `hydra_job_get_state`, `hydra_job_get_progress` | Read state or progress. | Copies; nothing to free. |
 | `hydra_job_get_snapshot` | An owned, consistent picture of a job. | Allocates; `hydra_job_snapshot_free`. |

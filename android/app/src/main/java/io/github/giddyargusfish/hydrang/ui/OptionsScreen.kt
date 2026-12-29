@@ -191,6 +191,9 @@ private fun DownloadsTab(s: AppSettings, set: (AppSettings) -> Unit) {
     Text(tr("Downloads at once") + ": ${s.maxDownloads}", style = MaterialTheme.typography.bodyLarge)
     Slider(value = s.maxDownloads.toFloat(), onValueChange = { set(s.copy(maxDownloads = it.roundToInt().coerceIn(1, 10))) }, valueRange = 1f..10f, steps = 8)
     SwitchRow("Wi-Fi only", s.wifiOnly, "Pause on mobile data and resume on Wi-Fi") { set(s.copy(wifiOnly = it)) }
+    SwitchRow("VPN only", s.vpnOnly, "Pause unless a VPN is connected") { set(s.copy(vpnOnly = it)) }
+    SwitchRow("Pause when the battery is low", s.pauseOnLowBattery, "Below ${s.lowBatteryPercent}%, unless charging") { set(s.copy(pauseOnLowBattery = it)) }
+    SwitchRow("Pause when storage is almost full", s.pauseOnLowStorage, "Below ${s.minFreeMb} MB free") { set(s.copy(pauseOnLowStorage = it)) }
     SwitchRow("Remove finished downloads from the list", s.removeCompleted, "The files stay where they were saved") { set(s.copy(removeCompleted = it)) }
 }
 
