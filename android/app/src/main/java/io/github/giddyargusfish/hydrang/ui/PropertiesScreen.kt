@@ -137,6 +137,13 @@ fun PropertiesScreen(manager: DownloadManager, id: Long, onBack: () -> Unit) {
                 }
             }
 
+            if (item.extra.isNotEmpty()) {
+                SectionHeader(if (item.kind == io.github.giddyargusfish.hydrang.JobKind.TORRENT) "Torrent" else "Video")
+                if (item.detail.isNotBlank()) InfoLine("Activity", tr(item.detail))
+                item.extra.forEach { (k, v) -> InfoLine(k, v) }
+            }
+            if (item.kind == io.github.giddyargusfish.hydrang.JobKind.TORRENT) TorrentSection(manager, item)
+
             SectionHeader("Sources")
             if (sources.isEmpty()) {
                 (listOf(item.url) + item.meta.mirrors).forEach { Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 1) }

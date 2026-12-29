@@ -25,6 +25,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import io.github.giddyargusfish.hydrang.video.VideoRequest
 import io.github.giddyargusfish.hydrang.video.VideoTasks
+import io.github.giddyargusfish.hydrang.torrent.TorrentTasks
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -196,19 +197,49 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
 
     private fun engineFor(id: Long): TaskEngine? = engines.firstOrNull { it.owns(id) }
 
-    // BitTorrent arrives with libtorrent4j in the next step.
-    private fun createTorrentEngine(): TaskEngine? = null
+    /** libtorrent jobs; null only if the engine class could not be created. */
+    var torrents: TorrentTasks? = null
+        private set
 
-    private fun torrentRecheck(@Suppress("UNUSED_PARAMETER") id: Long) {}
+    private fun createTorrentEngine(): TaskEngine? = runCatching {
+        TorrentTasks(context, File(workDir, ".torrent"), this) { _settings.value }.also { torrents = it }
+    }.onFailure { AppLog.e("BitTorrent engine unavailable: ${it.message}") }.getOrNull()
+
+    private fun torrentRecheck(id: Long) {
+        torrents?.recheck(id)
+        resume(id)
+    }
 
     private sealed class TorrentSource {
         data class Link(val link: String) : TorrentSource()
         data class Data(val file: File) : TorrentSource()
     }
 
-    @Suppress("UNUSED_PARAMETER")
-    private fun addTorrentImpl(src: TorrentSource, startNow: Boolean, queue: String?, category: String?, description: String): AddResult =
-        AddResult.Failed("BitTorrent is not available in this build")
+    private fun addTorrentImpl(src: TorrentSource, startNow: Boolean, queue: String?, category: String?, description: String): AddResult {
+        val t = torrents ?: return AddResult.Failed("BitTorrent is not available on this device")
+        return runCatching {
+            val id = when (src) {
+                is TorrentSource.Link -> t.addLink(src.link)
+                is TorrentSource.Data -> t.addFile(src.file)
+            }
+            val name = t.rows.value.firstOrNull { it.id == id }?.fileName ?: "torrent"
+            synchronized(lock) {
+                meta[id] = JobMeta(
+                    category = category ?: Categories.forName(name, _settings.value.categories).takeIf { it != Categories.GENERAL } ?: Categories.GENERAL,
+                    queue = queue,
+                    queueOrder = System.currentTimeMillis(),
+                    description = description,
+                    lastTryAt = if (startNow) System.currentTimeMillis() else 0,
+                )
+                if (startNow) wanted += id
+                persistLocked()
+            }
+            AppLog.i("added torrent $name")
+            reconcile()
+            if (startNow || queueRunning(queue)) DownloadService.ensureRunning(context)
+            AddResult.Added(id)
+        }.getOrElse { AddResult.Failed(it.message ?: "Could not add the torrent") }
+    }
 
     init {
         loadMeta()
@@ -899,7 +930,7 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
     fun hasPendingWork(): Boolean = synchronized(lock) {
         val states = _items.value.associate { it.id to it.state }
         wanted.any { id -> states[id]?.let { it != JobState.COMPLETED } ?: false } || saving.isNotEmpty() ||
-            _queues.value.any { it.running }
+            _queues.value.any { it.running } || (torrents?.seedingCount() ?: 0) > 0
     }
 
     fun pendingCount(): Int = _items.value.count { it.wanted && !it.isFinished }
@@ -925,6 +956,7 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
     fun reconcile() {
         pumpQueues()
         val allowed = networkAllowed()
+        torrents?.setNetworkAllowed(allowed)
         val now = System.currentTimeMillis()
         val wantedNow = synchronized(lock) { wanted.toSet() }
         for (id in wantedNow) {

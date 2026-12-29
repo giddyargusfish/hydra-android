@@ -161,6 +161,7 @@
     <string name="t_links_paste_any_text_every_address_in_it_73a06df6">Links (paste any text; every address in it is used)</string>
     <string name="t_maximum_speed_kb_s_e651817f">Maximum speed (KB/s)</string>
     <string name="t_new_profile_name_479ea2ff">New profile name</string>
+    <string name="t_torrent_added_09f0b611">Torrent added</string>
     <string name="t_update_available_14e7b468">Update available</string>
     <string name="t_categories_75ae45b8">Categories</string>
     <string name="t_clear_selection_93e9b556">Clear selection</string>
@@ -193,6 +194,7 @@
     <string name="t_add_batch_download_from_clipboard_a04b3459">Add batch download from clipboard</string>
     <string name="t_add_batch_download_from_text_file_dff3cff4">Add batch download from text file</string>
     <string name="t_add_downloads_from_a_metalink_file_d2befbcb">Add downloads from a Metalink file</string>
+    <string name="t_create_torrent_f1ec586b">Create .torrent</string>
     <string name="t_export_download_urls_432c06b4">Export download URLs</string>
     <string name="t_import_and_export_a0afd738">Import and export</string>
     <string name="t_exit_343b2b30">Exit</string>
@@ -220,6 +222,7 @@
     <string name="t_toolbar_buttons_c22a04f1">Toolbar buttons</string>
     <string name="t_table_columns_68f34971">Table columns</string>
     <string name="t_hydrang_follows_the_phone_s_language_on__b414a6c5">HydraNG follows the phone\'s language. On Android 13 and later you can pick a language for HydraNG alone.</string>
+    <string name="t_torrents_c0a67c53">Torrents</string>
     <string name="t_youtube_and_video_sites_b1e26b0f">YouTube and video sites</string>
     <string name="t_downloads_are_sorted_into_a_category_by__2265eaea">Downloads are sorted into a category by their extension. Separate extensions with spaces.</string>
     <string name="t_remove_6f2c1806">Remove</string>
@@ -362,6 +365,7 @@
     <string name="t_sources_1de05c6e">Sources</string>
     <string name="t_ranges_1331b453">Ranges</string>
     <string name="t_retries_stalls_5c7bae79">Retries / stalls</string>
+    <string name="t_activity_55026b0c">Activity</string>
     <string name="t_saved_to_05b49c73">Saved to</string>
     <string name="t_started_7b2baf46">Started</string>
     <string name="t_kb_s_c55f4165">KB/s</string>
@@ -398,6 +402,45 @@
     <string name="t_update_yt_dlp_automatically_1fc0453a">Update yt-dlp automatically</string>
     <string name="t_off_only_the_video_the_link_points_to_1a5cead6">Off: only the video the link points to</string>
     <string name="t_checks_at_most_once_a_day_before_a_video_5248c95b">Checks at most once a day, before a video download</string>
+    <string name="t_the_file_list_appears_once_the_torrent_s_c52de61f">The file list appears once the torrent\'s metadata has arrived.</string>
+    <string name="t_files_selected_421daaca">files selected</string>
+    <string name="t_only_the_first_500_files_are_listed_2a1997cf">Only the first 500 files are listed.</string>
+    <string name="t_select_none_2ab1f0ea">Select none</string>
+    <string name="t_apply_selection_638e3ae5">Apply selection</string>
+    <string name="t_copy_magnet_link_f5963e1b">Copy magnet link</string>
+    <string name="t_check_files_again_c50ffe55">Check files again</string>
+    <string name="t_bittorrent_engine_error_de7a452d">BitTorrent engine error</string>
+    <string name="t_no_limit_9ad329f1">No limit</string>
+    <string name="t_with_no_limit_at_all_seeding_stops_when__c392f0d9">With no limit at all, seeding stops when HydraNG\'s background service stops.</string>
+    <string name="t_choose_a_file_23e309fa">Choose a file…</string>
+    <string name="t_the_torrent_is_ready_85abcdb5">The .torrent is ready.</string>
+    <string name="t_could_not_create_the_torrent_7c64307e">Could not create the torrent</string>
+    <string name="t_create_887ae5cd">Create</string>
+    <string name="t_save_torrent_063cf0d1">Save .torrent</string>
+    <string name="t_files_in_this_torrent_6d2b8921">Files in this torrent</string>
+    <string name="t_network_af39be20">Network</string>
+    <string name="t_dht_find_peers_without_trackers_1041e252">DHT (find peers without trackers)</string>
+    <string name="t_local_peer_discovery_lsd_7b91c1b8">Local peer discovery (LSD)</string>
+    <string name="t_port_forwarding_upnp_nat_pmp_3e516c9c">Port forwarding (UPnP / NAT-PMP)</string>
+    <string name="t_encryption_14e0d86b">Encryption</string>
+    <string name="t_listening_port_2f1936c4">Listening port</string>
+    <string name="t_peers_68d00dde">Peers</string>
+    <string name="t_maximum_connections_9b4f0f9b">Maximum connections</string>
+    <string name="t_connections_per_torrent_5388f1d0">Connections per torrent</string>
+    <string name="t_speed_cee7d1f2">Speed</string>
+    <string name="t_download_limit_kb_s_0_none_e6b5ab4f">Download limit (KB/s, 0 = none)</string>
+    <string name="t_upload_limit_kb_s_0_none_c781f95e">Upload limit (KB/s, 0 = none)</string>
+    <string name="t_download_pieces_in_order_9e0663d6">Download pieces in order</string>
+    <string name="t_seeding_5d5068a9">Seeding</string>
+    <string name="t_seed_after_downloading_44d4e04c">Seed after downloading</string>
+    <string name="t_stop_at_share_ratio_9043cb29">Stop at share ratio</string>
+    <string name="t_stop_after_seeding_for_c3048409">Stop after seeding for</string>
+    <string name="t_trackers_one_per_line_ada8340e">Trackers (one per line)</string>
+    <string name="t_web_seeds_one_url_per_line_4b47a318">Web seeds (one URL per line)</string>
+    <string name="t_comment_5bc96bf0">Comment</string>
+    <string name="t_private_torrent_no_dht_or_peer_exchange_c78d837f">Private torrent (no DHT or peer exchange)</string>
+    <string name="t_lets_you_preview_media_while_it_download_ec50845c">Lets you preview media while it downloads; can be slower</string>
+    <string name="t_shares_the_finished_files_while_hydrang__aad16c0a">Shares the finished files while HydraNG runs, until a limit below is reached</string>
     <string name="t_main_download_queue_50af68a4">Main download queue</string>
     <string name="t_synchronization_queue_690c0f3d">Synchronization queue</string>
     <string name="t_programs_083f0713">Programs</string>

@@ -88,5 +88,10 @@ dependencies {
     // Video sites: CPython + yt-dlp + QuickJS, and ffmpeg/ffprobe (GPL-3.0).
     implementation(libs.youtubedl.android.library)
     implementation(libs.youtubedl.android.ffmpeg)
+    // BitTorrent: libtorrent (BSD) through libtorrent4j (MIT), one native jar per ABI.
+    implementation(libs.libtorrent4j)
+    implementation(libs.libtorrent4j.android.arm64)
+    implementation(libs.libtorrent4j.android.arm)
+    implementation(libs.libtorrent4j.android.x8664)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

@@ -122,6 +122,7 @@ sealed class Screen {
     object About : Screen()
     object YouTube : Screen()
     object Notices : Screen()
+    object Torrents : Screen()
 }
 
 enum class Group { ALL, UNFINISHED, FINISHED, QUEUE }
@@ -140,7 +141,7 @@ data class Filter(val group: Group = Group.ALL, val category: String? = null, va
 }
 
 /** Requests from outside the composition (share intent, clipboard, notification). */
-data class Incoming(val url: String? = null, val batch: String? = null)
+data class Incoming(val url: String? = null, val batch: String? = null, val torrent: android.net.Uri? = null)
 
 @Composable
 fun HydraAppUi(manager: DownloadManager, incoming: MutableState<Incoming?>, onFirstDownload: () -> Unit) {
@@ -155,6 +156,7 @@ fun HydraAppUi(manager: DownloadManager, incoming: MutableState<Incoming?>, onFi
         Screen.About -> AboutScreen(manager, onNotices = { screen = Screen.Notices }) { screen = Screen.Main }
         Screen.YouTube -> YouTubeSettingsScreen(manager) { screen = Screen.Main }
         Screen.Notices -> NoticesScreen { screen = Screen.About }
+        Screen.Torrents -> TorrentSettingsScreen(manager) { screen = Screen.Main }
     }
 }
 
@@ -165,6 +167,7 @@ private sealed class Dialog {
     data class Delete(val ids: List<Long>) : Dialog()
     data class MoveToQueue(val ids: List<Long>) : Dialog()
     object Speed : Dialog()
+    object CreateTorrent : Dialog()
     data class Message(val title: String, val text: String, val url: String? = null) : Dialog()
 }
 
@@ -212,6 +215,24 @@ private fun MainScreen(
     val pending = incoming.value
     LaunchedEffect(pending) {
         if (pending != null) {
+            if (pending.torrent != null) {
+                val uri = pending.torrent
+                scope.launch {
+                    val r = withContext(Dispatchers.IO) {
+                        val local = java.io.File(context.cacheDir, "open-${System.currentTimeMillis()}.torrent")
+                        runCatching {
+                            context.contentResolver.openInputStream(uri)!!.use { i -> local.outputStream().use { i.copyTo(it) } }
+                            manager.addTorrentFile(local, settings.startImmediately, null, null)
+                        }.getOrElse { io.github.giddyargusfish.hydrang.AddResult.Failed(it.message ?: "Could not open the file") }
+                            .also { local.delete() }
+                    }
+                    when (r) {
+                        is io.github.giddyargusfish.hydrang.AddResult.Added -> { onFirstDownload(); snackbar.showSnackbar(context.tr("Torrent added")) }
+                        is io.github.giddyargusfish.hydrang.AddResult.Failed -> snackbar.showSnackbar(r.message)
+                        else -> Unit
+                    }
+                }
+            }
             dialog = when {
                 pending.batch != null -> Dialog.Batch(pending.batch)
                 pending.url != null -> Dialog.Add(pending.url)
@@ -308,6 +329,7 @@ private fun MainScreen(
                                 onBatchClipboard = { dialog = Dialog.Batch(clipboardText(context)) },
                                 onBatchFile = { importBatch.launch(arrayOf("text/*")) },
                                 onMetalink = { importMetalink.launch(arrayOf("*/*")) },
+                                onCreateTorrent = { dialog = Dialog.CreateTorrent },
                                 onExportUrls = { exportUrls.launch("hydrang-urls.txt") },
                                 onSelectAll = { selected = visible.map { it.id }.toSet() },
                                 onSpeed = { dialog = Dialog.Speed },
@@ -410,6 +432,7 @@ private fun MainScreen(
             dialog = null
         }
         Dialog.Speed -> SpeedLimitDialog(manager, settings) { dialog = null }
+        Dialog.CreateTorrent -> CreateTorrentDialog(manager) { dialog = null }
         is Dialog.Message -> MessageDialog(d.title, d.text, d.url) { dialog = null }
     }
 }
@@ -505,6 +528,7 @@ private fun MainMenu(
     onBatchClipboard: () -> Unit,
     onBatchFile: () -> Unit,
     onMetalink: () -> Unit,
+    onCreateTorrent: () -> Unit,
     onExportUrls: () -> Unit,
     onSelectAll: () -> Unit,
     onSpeed: () -> Unit,
@@ -533,6 +557,7 @@ private fun MainMenu(
                     item("Add batch download from clipboard", onBatchClipboard)()
                     item("Add batch download from text file", onBatchFile)()
                     item("Add downloads from a Metalink file", onMetalink)()
+                    item("Create .torrent", onCreateTorrent)()
                     item("Export download URLs", onExportUrls)()
                     item("Import and export", { navigate(Screen.Options) })()
                     item("Exit", {
@@ -876,8 +901,11 @@ fun clipboardText(context: android.content.Context): String {
     return runCatching { cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString() }.getOrNull() ?: ""
 }
 
-fun clipboardUrl(context: android.content.Context): String? =
-    io.github.giddyargusfish.hydrang.Batch.extractUrls(clipboardText(context)).firstOrNull()
+fun clipboardUrl(context: android.content.Context): String? {
+    val text = clipboardText(context)
+    return io.github.giddyargusfish.hydrang.Batch.extractUrls(text).firstOrNull()
+        ?: Regex("magnet:\\?[^\\s\"'<>]+", RegexOption.IGNORE_CASE).find(text)?.value
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
