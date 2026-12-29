@@ -793,6 +793,8 @@ private fun DownloadTable(
         Col.TIME_LEFT -> SortKey.TIME_LEFT
         Col.RATE -> SortKey.RATE
         Col.LAST_TRY -> SortKey.LAST_TRY
+        Col.DOWNLOADED -> SortKey.SIZE
+        Col.TYPE -> SortKey.NAME
         Col.DESCRIPTION -> SortKey.NAME
     }
     Column(Modifier.fillMaxSize()) {
@@ -838,6 +840,8 @@ private fun DownloadTable(
                                 Col.TIME_LEFT -> Text(etaText(item), style = MaterialTheme.typography.bodyMedium, maxLines = 1)
                                 Col.RATE -> Text(rateText(item), style = MaterialTheme.typography.bodyMedium, maxLines = 1)
                                 Col.LAST_TRY -> Text(lastTryText(item), style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                                Col.DOWNLOADED -> Text(if (item.downloaded > 0) formatBytes(item.downloaded) else "", style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                                Col.TYPE -> Text(tr(item.kind.label), style = MaterialTheme.typography.bodyMedium, maxLines = 1)
                                 Col.DESCRIPTION -> Text(item.meta.description, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }

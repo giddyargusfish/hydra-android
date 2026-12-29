@@ -19,9 +19,13 @@ android {
         applicationId = "io.github.giddyargusfish.hydrang"
         minSdk = 24
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 28
+        versionName = "0.5.0"
 
+        // One universal APK with every ABI HydraNG builds libhydrang for
+        // (Giddy, 2026-12-29): no per-ABI splits. 32-bit x86 is left out
+        // because libhydrang is not built for it; the yt-dlp, ffmpeg and
+        // libtorrent natives for x86 are filtered out with it.
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }
@@ -44,10 +48,22 @@ android {
         buildConfig = true
     }
 
+    // No ABI splits: a single universal APK.
+    splits {
+        abi {
+            isEnable = false
+        }
+    }
+
     packaging {
         jniLibs {
-            // Keep .so files uncompressed and page-aligned in the APK.
-            useLegacyPackaging = false
+            // youtubedl-android ships Python and ffmpeg as lib*.zip.so archives
+            // that it unpacks from nativeLibraryDir at first start, so the
+            // libraries must be extracted on install (extractNativeLibs=true).
+            useLegacyPackaging = true
+        }
+        resources {
+            excludes += setOf("META-INF/DEPENDENCIES", "META-INF/LICENSE*", "META-INF/NOTICE*")
         }
     }
 }
@@ -69,5 +85,8 @@ dependencies {
     implementation(libs.androidx.compose.material.icons.core)
     implementation(libs.androidx.compose.material.icons.extended)
     implementation(libs.kotlinx.coroutines.android)
+    // Video sites: CPython + yt-dlp + QuickJS, and ffmpeg/ffprobe (GPL-3.0).
+    implementation(libs.youtubedl.android.library)
+    implementation(libs.youtubedl.android.ffmpeg)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

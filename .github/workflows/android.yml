@@ -90,10 +90,31 @@ jobs:
       - name: Build debug APK
         run: gradle -p android :app:assembleDebug --stacktrace
 
+      # One universal APK (all ABIs HydraNG ships), as Giddy decided 2026-12-29.
+      - name: Report APK size and ABIs
+        id: apk
+        run: |
+          set -euo pipefail
+          apk="$(ls android/app/build/outputs/apk/debug/*.apk | head -n1)"
+          version="$(grep -oP 'versionName = "\K[^"]+' android/app/build.gradle.kts)"
+          out="android/app/build/outputs/apk/debug/HydraNG-${version}-universal-debug.apk"
+          mv "$apk" "$out"
+          bytes="$(stat -c %s "$out")"
+          echo "APK: $out ($bytes bytes, $(du -h "$out" | cut -f1))"
+          echo "ABIs: $(unzip -l "$out" | awk '{print $4}' | grep -oP '^lib/\K[^/]+' | sort -u | tr '\n' ' ')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          {
+            echo "### HydraNG $version universal debug APK"
+            echo ""
+            echo "- size: $bytes bytes ($(du -h "$out" | cut -f1))"
+            echo "- ABIs: $(unzip -l "$out" | awk '{print $4}' | grep -oP '^lib/\K[^/]+' | sort -u | tr '\n' ' ')"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: HydraNG-debug-apk
+          name: HydraNG-${{ steps.apk.outputs.version }}-universal-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+          compression-level: 0
           retention-days: 30

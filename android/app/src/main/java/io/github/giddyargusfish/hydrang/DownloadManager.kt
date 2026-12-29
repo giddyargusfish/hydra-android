@@ -196,6 +196,11 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
 
     private fun engineFor(id: Long): TaskEngine? = engines.firstOrNull { it.owns(id) }
 
+    // BitTorrent arrives with libtorrent4j in the next step.
+    private fun createTorrentEngine(): TaskEngine? = null
+
+    private fun torrentRecheck(@Suppress("UNUSED_PARAMETER") id: Long) {}
+
     init {
         loadMeta()
         video = VideoTasks(context, File(workDir, ".video"), this) { _settings.value }
