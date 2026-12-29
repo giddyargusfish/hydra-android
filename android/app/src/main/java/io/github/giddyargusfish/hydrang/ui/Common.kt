@@ -159,7 +159,9 @@ fun Dot(color: Color) = Box(Modifier.size(8.dp).clip(MaterialTheme.shapes.extraL
 fun statusText(context: Context, item: DownloadItem): String = when {
     item.saving -> context.tr("Saving…")
     item.state == JobState.COMPLETED -> context.tr("Complete")
+    item.linkExpired -> context.tr("Link expired")
     item.blockedByQuota -> context.tr("Quota reached")
+    item.pauseReason.isNotBlank() && !item.state.isActive -> item.pauseReason
     item.waitingForNetwork -> context.tr("Waiting for network")
     item.state == JobState.DOWNLOADING -> if (item.total > 0) String.format("%.1f%%", item.fraction * 100) else context.tr("Receiving data…")
     item.state == JobState.RESOLVING -> context.tr("Connecting…")

@@ -81,6 +81,18 @@ pub(crate) fn from_io(e: &std::io::Error) -> Detail {
         K::InvalidData | K::UnexpectedEof => E::HYDRA_ERR_PROTOCOL,
         _ => E::HYDRA_ERR_IO,
     };
+    // An address that stopped admitting us mid-transfer (a signed link whose
+    // window closed while ranges were still being fetched). Told apart from a
+    // protocol error so the application can offer a fresh link instead of a
+    // retry that is refused the same way.
+    if let Some(status) = expired_status_in(e) {
+        return Detail {
+            code: E::HYDRA_ERR_LINK_EXPIRED as u32,
+            os_error: 0,
+            http_status: i32::from(status),
+            message: format!("the download link stopped working ({e})"),
+        };
+    }
     let os = e.raw_os_error().unwrap_or(0);
     // ENOSPC is 28 across Unix/Windows standard errnos.
     let code = if os == 28 {
@@ -94,6 +106,20 @@ pub(crate) fn from_io(e: &std::io::Error) -> Detail {
         http_status: 0,
         message: e.to_string(),
     }
+}
+
+/// The expired-link status behind a transfer error, if there is one.
+///
+/// The typed status is preferred; the message is the fallback for an error
+/// that was re-wrapped on its way up (a stall report quotes its last cause).
+fn expired_status_in(e: &std::io::Error) -> Option<u16> {
+    if let Some(s) = hya_net::relink::status_of(e) {
+        return hya_net::relink::is_expired_status(s).then_some(s);
+    }
+    let text = e.to_string();
+    [403u16, 410]
+        .into_iter()
+        .find(|s| text.contains(&format!("unexpected status {s} ")))
 }
 
 /// Maps an integer error code to its ABI enum value.
@@ -119,6 +145,7 @@ pub(crate) fn to_code(code: u32) -> E {
         17 => E::HYDRA_ERR_ALREADY_EXISTS,
         18 => E::HYDRA_ERR_RESOURCE_LIMIT,
         19 => E::HYDRA_ERR_SHUTDOWN,
+        21 => E::HYDRA_ERR_LINK_EXPIRED,
         _ => E::HYDRA_ERR_INTERNAL,
     }
 }
@@ -164,6 +191,7 @@ pub(crate) fn name(code: u32) -> &'static str {
         18 => "HYDRA_ERR_RESOURCE_LIMIT",
         19 => "HYDRA_ERR_SHUTDOWN",
         20 => "HYDRA_ERR_INTERNAL",
+        21 => "HYDRA_ERR_LINK_EXPIRED",
         _ => "HYDRA_ERR_UNKNOWN",
     }
 }

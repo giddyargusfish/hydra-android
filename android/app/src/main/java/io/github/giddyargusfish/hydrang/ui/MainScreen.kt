@@ -100,6 +100,7 @@ import io.github.giddyargusfish.hydrang.AppSettings
 import io.github.giddyargusfish.hydrang.Column as Col
 import io.github.giddyargusfish.hydrang.DownloadItem
 import io.github.giddyargusfish.hydrang.DownloadManager
+import io.github.giddyargusfish.hydrang.JobKind
 import io.github.giddyargusfish.hydrang.JobState
 import io.github.giddyargusfish.hydrang.LayoutMode
 import io.github.giddyargusfish.hydrang.QueueDef
@@ -146,7 +147,13 @@ data class Filter(val group: Group = Group.ALL, val category: String? = null, va
 }
 
 /** Requests from outside the composition (share intent, clipboard, notification). */
-data class Incoming(val url: String? = null, val batch: String? = null, val torrent: android.net.Uri? = null)
+data class Incoming(
+    val url: String? = null,
+    val batch: String? = null,
+    val torrent: android.net.Uri? = null,
+    /** Open "Refresh address" for this job (failure notification). */
+    val refreshJob: Long? = null,
+)
 
 @Composable
 fun HydraAppUi(manager: DownloadManager, incoming: MutableState<Incoming?>, onFirstDownload: () -> Unit) {
@@ -182,6 +189,7 @@ private sealed class Dialog {
     object Columns : Dialog()
     data class PickQueue(val start: Boolean) : Dialog()
     data class Message(val title: String, val text: String, val url: String? = null) : Dialog()
+    data class Refresh(val id: Long, val url: String) : Dialog()
 }
 
 fun sortItems(list: List<DownloadItem>, key: SortKey, ascending: Boolean): List<DownloadItem> {
@@ -246,7 +254,15 @@ private fun MainScreen(
                     }
                 }
             }
+            // A shared or copied link for a download whose link expired goes to
+            // "Refresh address" rather than adding the same file a second time.
+            val expiredMatch = pending.url?.let { u ->
+                val name = manager.suggestedName(u)
+                items.firstOrNull { it.linkExpired && it.fileName.equals(name, true) }
+            }
             dialog = when {
+                pending.refreshJob != null -> Dialog.Refresh(pending.refreshJob, "")
+                expiredMatch != null && pending.url != null -> Dialog.Refresh(expiredMatch.id, pending.url)
                 pending.batch != null -> Dialog.Batch(pending.batch)
                 pending.url != null -> Dialog.Add(pending.url)
                 else -> null
@@ -457,7 +473,12 @@ private fun MainScreen(
                             selected = if (item.id in selected) selected - item.id else selected + item.id
                         }
                         if (selected.isEmpty()) selectingMany = false
-                        val actions = RowActions(manager, settings, navigate, onDelete = { dialog = Dialog.Delete(listOf(it)) }, onMove = { dialog = Dialog.MoveToQueue(listOf(it)) })
+                        val actions = RowActions(
+                            manager, settings, navigate,
+                            onDelete = { dialog = Dialog.Delete(listOf(it)) },
+                            onMove = { dialog = Dialog.MoveToQueue(listOf(it)) },
+                            onRefresh = { dialog = Dialog.Refresh(it, "") },
+                        )
                         if (table) {
                             DownloadTable(visible, selected, settings, manager, onTap, onLong, actions)
                         } else {
@@ -526,6 +547,16 @@ private fun MainScreen(
             dialog = null
         }
         is Dialog.Message -> MessageDialog(d.title, d.text, d.url) { dialog = null }
+        is Dialog.Refresh -> {
+            val item = items.firstOrNull { it.id == d.id }
+            if (item != null) {
+                RefreshAddressDialog(manager, item, d.url, onDismiss = { dialog = null }) {
+                    scope.launch { snackbar.showSnackbar(context.tr("New address accepted; continuing the download")) }
+                }
+            } else {
+                LaunchedEffect(d) { dialog = null }
+            }
+        }
     }
 }
 
@@ -726,6 +757,7 @@ class RowActions(
     val navigate: (Screen) -> Unit,
     val onDelete: (Long) -> Unit,
     val onMove: (Long) -> Unit,
+    val onRefresh: (Long) -> Unit = {},
 )
 
 @Composable
@@ -745,6 +777,9 @@ fun RowMenu(item: DownloadItem, actions: RowActions) {
             mi("Copy address") { copyText(context, "URL", item.url) }
             if (!item.isFinished) {
                 if (item.wanted || item.state.isActive) mi("Stop Download") { m.pause(item.id) } else mi("Resume Download") { m.resume(item.id) }
+            }
+            if (item.kind == JobKind.HTTP && !item.isFinished) {
+                mi(if (item.linkExpired) "Refresh address (link expired)" else "Refresh address") { actions.onRefresh(item.id) }
             }
             mi("Redownload") { m.redownload(item.id) }
             mi("Move to queue") { actions.onMove(item.id) }

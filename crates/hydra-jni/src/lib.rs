@@ -32,11 +32,12 @@ use hydra::{
     hydra_job_config_init, hydra_job_config_t, hydra_job_create, hydra_job_create_from_metalink,
     hydra_job_get_snapshot, hydra_job_get_sources, hydra_job_id_array_free, hydra_job_id_array_t,
     hydra_job_id_t, hydra_job_pause, hydra_job_remove, hydra_job_resume, hydra_job_set_credentials,
-    hydra_job_set_max_bytes_per_second, hydra_job_set_output_path, hydra_job_snapshot_free,
-    hydra_job_snapshot_t, hydra_job_start, hydra_last_error, hydra_metalink_fetch,
-    hydra_metalink_file_array_free, hydra_metalink_file_array_t, hydra_metalink_files,
-    hydra_metalink_free, hydra_metalink_open, hydra_metalink_t, hydra_progress_t,
-    hydra_proxy_config_t, hydra_source_array_free, hydra_source_array_t, hydra_string_t,
+    hydra_job_set_max_bytes_per_second, hydra_job_set_output_path, hydra_job_set_url,
+    hydra_job_snapshot_free, hydra_job_snapshot_t, hydra_job_start, hydra_last_error,
+    hydra_metalink_fetch, hydra_metalink_file_array_free, hydra_metalink_file_array_t,
+    hydra_metalink_files, hydra_metalink_free, hydra_metalink_open, hydra_metalink_t,
+    hydra_progress_t, hydra_proxy_config_t, hydra_source_array_free, hydra_source_array_t,
+    hydra_string_t,
 };
 use jni::objects::{JClass, JLongArray, JObject, JObjectArray, JString};
 use jni::sys::{jboolean, jint, jlong, jlongArray, jobjectArray, jstring};
@@ -820,6 +821,27 @@ pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_jobSetO
         let p = jstring_to_cstring(env, &path)?;
         // SAFETY: valid engine; string outlives the call.
         check(unsafe { hydra_job_set_output_path(e, job as hydra_job_id_t, p.as_ptr()) })
+    })
+}
+
+/// `HydraNative.jobSetUrl(engine: Long, job: Long, url: String)` — replace a
+/// stopped job's address with a fresh link to the same file, keeping what was
+/// downloaded. Blocking (probes the new link); call it off the main thread.
+/// Throws with the engine's reason (`HYDRA_ERR_VERIFICATION: ...`) when the new
+/// link is not provably the same file.
+#[no_mangle]
+pub extern "system" fn Java_io_github_giddyargusfish_hydrang_HydraNative_jobSetUrl<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    engine: jlong,
+    job: jlong,
+    url: JString<'local>,
+) {
+    guard(&mut env, (), |env| {
+        let e = engine_ptr(engine)?;
+        let u = jstring_to_cstring(env, &url)?;
+        // SAFETY: valid engine; string outlives the call.
+        check(unsafe { hydra_job_set_url(e, job as hydra_job_id_t, u.as_ptr()) })
     })
 }
 

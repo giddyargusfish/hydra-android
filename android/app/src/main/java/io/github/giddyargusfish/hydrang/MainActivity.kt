@@ -28,6 +28,11 @@ import io.github.giddyargusfish.hydrang.ui.clipboardUrl
 
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        /** Long: open the "Refresh address" dialog for this job (from a failure notification). */
+        const val EXTRA_REFRESH_JOB = "io.github.giddyargusfish.hydrang.REFRESH_JOB"
+    }
+
     private val incoming = mutableStateOf<Incoming?>(null)
     private var lastClipboardOffer: String? = null
 
@@ -79,6 +84,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
+        val refresh = intent?.getLongExtra(EXTRA_REFRESH_JOB, -1L) ?: -1L
+        if (refresh >= 0) {
+            intent?.removeExtra(EXTRA_REFRESH_JOB)
+            incoming.value = Incoming(refreshJob = refresh)
+            return
+        }
         // A .torrent file opened from a file manager or browser download, or shared.
         val stream: Uri? = when (intent?.action) {
             Intent.ACTION_VIEW -> intent.data?.takeIf { it.scheme == "content" || it.scheme == "file" }

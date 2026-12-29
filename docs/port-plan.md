@@ -316,3 +316,21 @@ out (yt-dlp downloads fragments itself, hydra handles plain files).
 - [~] Strings merged from 0.4.18's `assets/android-locales` (29 locales; exact and case-insensitive matches): about 114 of 463 UI strings now translated per locale, the rest fall back to English
 - [~] App relicensed to GPL-3.0-or-later; hydra-jni and engine crates stay MIT OR Apache-2.0; CI licence guard checks hydra-jni's graph for GPL crates and licence changes
 - [~] Third-party notices: in-app (About > Third-party notices) and `android/THIRD-PARTY-NOTICES.md`
+
+## Background reliability and expired-link recovery (draft PR)
+
+Independent implementation of behaviours seen in Pull and Maglev (both
+GPL-3.0-only); ideas only, no code copied. See the PR description.
+
+### Background
+- [~] Partial wake lock and Wi-Fi lock (`WIFI_MODE_FULL_HIGH_PERF` below Android 14, `WIFI_MODE_FULL_LOW_LATENCY` from 14), held only while a download is transferring, each with a 10-minute timeout renewed every 8 minutes, released on idle and when the service stops
+- [~] Foreground service type `specialUse` on Android 14+ (with `PROPERTY_SPECIAL_USE_FGS_SUBTYPE`), `dataSync` on 10–13: no six-hour daily cap on Android 15. Acceptable because HydraNG is not distributed through Google Play; revisit if that changes. `onTimeout` handling kept
+- [~] Failed downloads go back in the queue on their own: exponential backoff (5 s doubling, capped at 5 min) with jitter into the upper half, up to the "Automatic retries" count; transient = network, timeout, 5xx, 408, 429
+- [~] Pause reasons, shown as the row status and in the ongoing notification: paused by you, no network, VPN required, Wi-Fi only on a metered network, low battery, low storage, quota, outside the download window
+- [~] New settings (Options > Downloads): VPN only (off), pause when the battery is low (off, 15 %, not while charging), pause when storage is almost full (on, 200 MB)
+
+### Expired links
+- [~] Engine: `HYDRA_ERR_LINK_EXPIRED` (403/410, or an error body saying the link expired), not retried automatically
+- [~] Engine: `hydra_job_set_url` probes a new link and adopts it only if the size matches and the original's ETag / Last-Modified match; otherwise refused with the reason and the partial data kept. Persisted across restarts
+- [~] App: "Refresh address" in the row menu and Properties for file downloads, in the failure notification, and when a shared or copied link matches a download whose link expired; the dialog pre-fills from the clipboard
+- [ ] Re-resolving the originally added URL automatically (a redirector that hands out fresh signed links) before asking the user

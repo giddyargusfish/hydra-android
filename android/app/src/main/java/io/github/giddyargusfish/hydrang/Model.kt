@@ -332,6 +332,15 @@ data class AppSettings(
     /** Accept links from the Hydra browser extension on 127.0.0.1 (testing). */
     val receiverOn: Boolean = false,
     val batteryAsked: Boolean = false,
+    // ---- Background reliability ----
+    /** Only download while a VPN is the active network. */
+    val vpnOnly: Boolean = false,
+    /** Pause below [lowBatteryPercent] unless charging. */
+    val pauseOnLowBattery: Boolean = false,
+    val lowBatteryPercent: Int = 15,
+    /** Pause when free space where downloads are written drops below [minFreeMb]. */
+    val pauseOnLowStorage: Boolean = true,
+    val minFreeMb: Long = 200,
     // ---- Torrents ----
     val btDht: Boolean = true,
     val btLsd: Boolean = true,
@@ -400,6 +409,8 @@ data class AppSettings(
         .put("adaptiveConnections", adaptiveConnections).put("windowOn", windowOn)
         .put("windowStartHour", windowStartHour).put("windowEndHour", windowEndHour)
         .put("receiverOn", receiverOn).put("batteryAsked", batteryAsked)
+        .put("vpnOnly", vpnOnly).put("pauseOnLowBattery", pauseOnLowBattery).put("lowBatteryPercent", lowBatteryPercent)
+        .put("pauseOnLowStorage", pauseOnLowStorage).put("minFreeMb", minFreeMb)
         .put("btDht", btDht).put("btLsd", btLsd).put("btUpnp", btUpnp).put("btEncryption", btEncryption.name)
         .put("btMaxPeers", btMaxPeers).put("btPeersPerTorrent", btPeersPerTorrent).put("btDownBps", btDownBps).put("btUpBps", btUpBps)
         .put("btListenPort", btListenPort).put("btSeed", btSeed).put("btSeedRatio", btSeedRatio.toDouble())
@@ -467,6 +478,11 @@ data class AppSettings(
                 quotaHours = o.optLong("quotaHours", base.quotaHours).coerceAtLeast(1),
                 adaptiveConnections = o.optBoolean("adaptiveConnections", base.adaptiveConnections),
                 windowOn = o.optBoolean("windowOn", base.windowOn),
+                vpnOnly = o.optBoolean("vpnOnly", base.vpnOnly),
+                pauseOnLowBattery = o.optBoolean("pauseOnLowBattery", base.pauseOnLowBattery),
+                lowBatteryPercent = o.optInt("lowBatteryPercent", base.lowBatteryPercent).coerceIn(5, 50),
+                pauseOnLowStorage = o.optBoolean("pauseOnLowStorage", base.pauseOnLowStorage),
+                minFreeMb = o.optLong("minFreeMb", base.minFreeMb).coerceIn(50, 10_000),
                 windowStartHour = o.optInt("windowStartHour", base.windowStartHour).coerceIn(0, 23),
                 windowEndHour = o.optInt("windowEndHour", base.windowEndHour).coerceIn(0, 23),
                 receiverOn = o.optBoolean("receiverOn", base.receiverOn),

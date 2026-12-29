@@ -53,6 +53,7 @@ object Notifications {
         val title = when {
             running.isNotEmpty() -> if (running.size == 1) running[0].fileName else context.tr("Downloading files") + ": ${running.size}"
             active.any { it.saving } -> context.tr("Saving to Downloads")
+            active.any { it.pauseReason.isNotBlank() } -> active.first { it.pauseReason.isNotBlank() }.pauseReason
             active.any { it.waitingForNetwork } -> context.tr("Waiting for network")
             active.isNotEmpty() -> context.tr("Waiting to resume")
             else -> "HydraNG"
@@ -82,6 +83,7 @@ object Notifications {
             builder.setProgress(0, 0, true)
         }
         if (running.isNotEmpty()) builder.addAction(0, context.tr("Pause All"), pauseAll)
+        DownloadService.onActivityChanged(running.isNotEmpty())
         return builder.build()
     }
 
@@ -118,15 +120,32 @@ object Notifications {
         post(context, (jobId % 100_000).toInt() + 1_000, b.build())
     }
 
-    fun showFailed(context: Context, jobId: Long, name: String) {
-        val n = NotificationCompat.Builder(context, CHANNEL_EVENTS)
+    fun showFailed(context: Context, jobId: Long, name: String, linkExpired: Boolean = false) {
+        val b = NotificationCompat.Builder(context, CHANNEL_EVENTS)
             .setSmallIcon(R.drawable.ic_stat_hydra)
             .setContentTitle(name)
-            .setContentText(context.tr("Download failed"))
+            .setContentText(context.tr(if (linkExpired) "The download link expired" else "Download failed"))
             .setAutoCancel(true)
             .setContentIntent(openAppIntent(context))
-            .build()
-        post(context, (jobId % 100_000).toInt() + 1_000, n)
+        // Any failed file download can take a fresh link; an expired one says so first.
+        val refresh = PendingIntent.getActivity(
+            context,
+            (jobId % 100_000).toInt() + 20_000,
+            Intent(context, MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_REFRESH_JOB, jobId)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        if (linkExpired) b.setStyle(NotificationCompat.BigTextStyle().bigText(context.tr("Paste a fresh link to the same file to continue from where it stopped.")))
+        b.addAction(0, context.tr("Refresh address"), refresh)
+        post(context, failedId(jobId), b.build())
+    }
+
+    private fun failedId(jobId: Long) = (jobId % 100_000).toInt() + 1_000
+
+    /** Removes a job's failure notification (its address was refreshed). */
+    fun cancelFailed(context: Context, jobId: Long) {
+        NotificationManagerCompat.from(context).cancel(failedId(jobId))
     }
 
     fun showQueueDone(context: Context, queue: String) {

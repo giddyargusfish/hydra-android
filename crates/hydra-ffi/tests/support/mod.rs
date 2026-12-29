@@ -32,6 +32,10 @@ pub struct Behaviour {
     pub redirect: Option<(String, String)>,
     /// Answer `403` to any request whose head does not contain this.
     pub admit_only: Option<String>,
+    /// The `ETag` value sent when `validator` is set (default `"v1-strong"`).
+    pub etag: Option<String>,
+    /// Send this `Last-Modified`.
+    pub last_modified: Option<String>,
 }
 
 impl Default for Behaviour {
@@ -44,6 +48,8 @@ impl Default for Behaviour {
             force_status: None,
             redirect: None,
             admit_only: None,
+            etag: None,
+            last_modified: None,
         }
     }
 }
@@ -241,11 +247,14 @@ fn handle(
             }
         }
 
-        let validator = if b.validator {
-            "ETag: \"v1-strong\"\r\n"
+        let mut validator = if b.validator {
+            format!("ETag: {}\r\n", b.etag.as_deref().unwrap_or("\"v1-strong\""))
         } else {
-            ""
+            String::new()
         };
+        if let Some(lm) = &b.last_modified {
+            validator.push_str(&format!("Last-Modified: {lm}\r\n"));
+        }
         let accept = if b.ranges {
             "Accept-Ranges: bytes\r\n"
         } else {

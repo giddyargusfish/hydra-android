@@ -17,6 +17,7 @@ enum hydra_error_code_t.HYDRA_ERR_INVALID_ARGUMENT 1
 enum hydra_error_code_t.HYDRA_ERR_INVALID_STATE 3
 enum hydra_error_code_t.HYDRA_ERR_INVALID_URL 2
 enum hydra_error_code_t.HYDRA_ERR_IO 10
+enum hydra_error_code_t.HYDRA_ERR_LINK_EXPIRED 21
 enum hydra_error_code_t.HYDRA_ERR_NETWORK 6
 enum hydra_error_code_t.HYDRA_ERR_NOT_FOUND 16
 enum hydra_error_code_t.HYDRA_ERR_NO_SPACE 12
@@ -272,6 +273,7 @@ symbol hydra_job_resume
 symbol hydra_job_set_credentials
 symbol hydra_job_set_max_bytes_per_second
 symbol hydra_job_set_output_path
+symbol hydra_job_set_url
 symbol hydra_job_snapshot_free
 symbol hydra_job_start
 symbol hydra_last_error

@@ -1,8 +1,13 @@
 package io.github.giddyargusfish.hydrang
 
 import android.content.ContentValues
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.os.BatteryManager
+import androidx.core.content.ContextCompat
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -72,7 +77,14 @@ data class DownloadItem(
     val detail: String = "",
     /** Torrent peers / seeds, video format, … shown in Properties. */
     val extra: Map<String, String> = emptyMap(),
+    /** libhydra's error code for a failed job ([EngineError]); 0 otherwise. */
+    val errorCode: Int = 0,
+    /** "Why it's paused": empty while it runs or once it is done. */
+    val pauseReason: String = "",
 ) {
+    /** The link stopped working (403/410/expired signature); a fresh address can rescue the partial data. */
+    val linkExpired: Boolean get() = state == JobState.FAILED && errorCode == EngineError.LINK_EXPIRED
+
     val fraction: Float get() = if (total > 0) (downloaded.toDouble() / total).toFloat().coerceIn(0f, 1f) else 0f
     val category: String get() = meta.category
     val queue: String? get() = meta.queue
@@ -186,6 +198,10 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
 
     @Volatile private var online = false
     @Volatile private var metered = true
+    @Volatile private var vpn = false
+    @Volatile private var batteryPercent = -1
+    @Volatile private var charging = false
+    private var lastHolds: List<PauseReason> = emptyList()
     @Volatile private var currentNetwork: Network? = null
     @Volatile private var lastRefresh = 0L
     @Volatile private var quotaBlocked = false
@@ -280,6 +296,7 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
         }
         quotaBlocked = quotaExceeded()
         watchNetwork()
+        watchBattery()
         startEventLoop()
         startTicker()
         refresh()
@@ -655,6 +672,48 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
         }
     }
 
+    /**
+     * Gives a stopped download a fresh link to the same file and continues it
+     * from what is already on disk. The engine probes the new link first and
+     * refuses it unless the size (and the original's ETag / Last-Modified)
+     * match, so a different file can never be spliced in.
+     *
+     * Blocking (one network probe): call off the main thread. Returns null on
+     * success, otherwise the reason it was refused; the download is then left
+     * exactly as it was.
+     */
+    fun refreshAddress(id: Long, newUrl: String): String? {
+        val url = newUrl.trim()
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) {
+            return context.tr("Enter an http or https link")
+        }
+        if (engineFor(id) != null) return context.tr("Only regular file downloads can take a new address")
+        if (jobState(id)?.isActive == true) {
+            synchronized(lock) {
+                wanted -= id
+                retryAt -= id
+                persistLocked()
+            }
+            call { HydraNative.jobPause(engine, id) }
+            for (attempt in 0 until 50) {
+                if (jobState(id)?.isActive != true) break
+                Thread.sleep(100)
+            }
+        }
+        try {
+            HydraNative.jobSetUrl(engine, id, url)
+        } catch (t: Throwable) {
+            val raw = t.message ?: "The new link was refused"
+            AppLog.w("new address refused: $raw")
+            return raw.substringAfter(": ", raw)
+        }
+        AppLog.i("download $id: address replaced; continuing from ${formatBytes(_items.value.firstOrNull { it.id == id }?.downloaded ?: 0)}")
+        Notifications.cancelFailed(context, id)
+        snapshotSoon()
+        resume(listOf(id))
+        return null
+    }
+
     fun setJobSpeedLimit(id: Long, bps: Long) {
         val ext = engineFor(id)
         if (ext != null) call { ext.setSpeedLimit(id, bps) } else call { HydraNative.jobSetMaxBytesPerSecond(engine, id, bps) }
@@ -987,7 +1046,21 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
 
     // ---- the reconcile loop -------------------------------------------
 
-    private fun networkAllowed(): Boolean = online && (!_settings.value.wifiOnly || !metered) && !quotaBlocked && inWindow()
+    private fun networkAllowed(): Boolean = holdReasons().isEmpty()
+
+    /** Device state the pause rules look at. */
+    private fun conditions() = DeviceConditions(
+        online = online,
+        metered = metered,
+        vpn = vpn,
+        batteryPercent = batteryPercent,
+        charging = charging,
+        freeBytes = runCatching { workDir.usableSpace }.getOrDefault(-1L),
+    )
+
+    /** Every setting or condition holding wanted downloads back right now (empty = they may run). */
+    fun holdReasons(): List<PauseReason> =
+        PauseReasons.evaluate(conditions(), PauseRules.from(_settings.value), quotaBlocked, inWindow())
 
     /** Options > General > download window: only between the start and end hour (local time). */
     fun inWindow(): Boolean {
@@ -1044,8 +1117,16 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
         return if (q != null && q.schedule.retriesEnabled) q.schedule.retries else _settings.value.maxRetries
     }
 
-    private fun onFailed(id: Long, httpStatus: Int) =
-        onFailed(id, httpStatus, httpStatus in 400..499 && httpStatus != 408 && httpStatus != 429)
+    /** A hydra job failed: retry transient failures with backoff, stop on the rest. */
+    private fun onFailed(id: Long, httpStatus: Int, errorCode: Int) {
+        when (RetryPolicy.classify(errorCode, httpStatus)) {
+            FailureKind.TRANSIENT -> onFailed(id, httpStatus, permanent = false)
+            FailureKind.PERMANENT -> onFailed(id, httpStatus, permanent = true)
+            FailureKind.NEEDS_NEW_LINK -> onFailed(id, httpStatus, permanent = true, linkExpired = true)
+        }
+    }
+
+    private fun retryPolicy(id: Long) = RetryPolicy(maxAttempts = retryBudget(id))
 
     // ---- TaskListener: video and torrent engines ----------------------
 
@@ -1065,13 +1146,13 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
         refresh()
     }
 
-    private fun onFailed(id: Long, httpStatus: Int, permanent: Boolean) {
-        val budget = retryBudget(id)
+    private fun onFailed(id: Long, httpStatus: Int, permanent: Boolean, linkExpired: Boolean = false) {
+        val policy = retryPolicy(id)
         var gaveUp = false
         synchronized(lock) {
             if (id !in wanted) return
             val n = (retries[id] ?: 0) + 1
-            if (permanent || n > budget) {
+            if (permanent || !policy.allows(n)) {
                 wanted -= id
                 retries -= id
                 retryAt -= id
@@ -1080,17 +1161,18 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
                 gaveUp = true
             } else {
                 retries[id] = n
-                retryAt[id] = System.currentTimeMillis() + minOf(60_000L, 2_000L shl n)
+                retryAt[id] = System.currentTimeMillis() + policy.delayMs(n)
             }
         }
         val item = _items.value.firstOrNull { it.id == id }
         if (gaveUp) {
             AppLog.e("${item?.fileName ?: id} failed${if (httpStatus != 0) " (HTTP $httpStatus)" else ""}: ${item?.errorMessage ?: ""}")
             Sounds.play(context, _settings.value, SoundEvent.FAILED)
-            if (_settings.value.notifyFailed) Notifications.showFailed(context, id, item?.fileName ?: "Download")
+            if (_settings.value.notifyFailed) Notifications.showFailed(context, id, item?.fileName ?: "Download", linkExpired)
             scope.launch { reconcile() }
         } else {
-            AppLog.w("${item?.fileName ?: id} interrupted, will retry")
+            val wait = synchronized(lock) { retryAt[id] }?.let { (it - System.currentTimeMillis()) / 1000 } ?: 0
+            AppLog.w("${item?.fileName ?: id} interrupted, will retry in ${wait}s")
         }
     }
 
@@ -1272,7 +1354,7 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
                 val jobId = ev[2]
                 when (kind) {
                     EventKind.COMPLETED -> onCompleted(jobId)
-                    EventKind.FAILED -> onFailed(jobId, ev[9].toInt())
+                    EventKind.FAILED -> onFailed(jobId, ev[9].toInt(), ev[8].toInt())
                     EventKind.PAUSED -> {
                         snapshotSoon()
                         // A pause we asked for to rebind after a network change:
@@ -1303,7 +1385,11 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
                     val w = inWindow()
                     val windowChanged = lastWindow != null && lastWindow != w
                     lastWindow = w
-                    if (due || windowChanged || _queues.value.any { it.running }) reconcile()
+                    // Battery and storage change without a callback we act on directly.
+                    val holds = holdReasons()
+                    val holdsChanged = holds != lastHolds
+                    lastHolds = holds
+                    if (due || windowChanged || holdsChanged || _queues.value.any { it.running }) reconcile()
                 }
                 if (active && ticks % 15 == 0) snapshotNow()
             }
@@ -1366,7 +1452,9 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
             Log.w(TAG, "list jobs failed", t)
             return
         }
-        val allowed = networkAllowed()
+        val holds = holdReasons()
+        val allowed = holds.isEmpty()
+        val now = System.currentTimeMillis()
         val list: List<DownloadItem> = ids.toList().mapNotNull { id: Long ->
             runCatching {
                 val n = HydraNative.jobNumbers(engine, id)
@@ -1402,16 +1490,39 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
                         saving = id in saving,
                         meta = m,
                         blockedByQuota = quotaBlocked && id in wanted && !state.isTerminal,
+                        errorCode = n[1].toInt(),
+                        pauseReason = whyPaused(id, state, holds, now, n[1].toInt()),
                     )
                 }
             }.getOrNull()
-        } + engineRows(allowed)
+        } + engineRows(allowed, holds, now)
         _items.value = list.sortedByDescending { item -> item.meta.addedAt }
         val list2 = _items.value
         Notifications.updateProgress(context, list2)
     }
 
-    private fun engineRows(allowed: Boolean): List<DownloadItem> = engines.flatMap { e ->
+    /** The "why it's paused" line for one job. Call with [lock] held. */
+    private fun whyPaused(id: Long, state: JobState, holds: List<PauseReason>, now: Long, errorCode: Int): String {
+        if (state == JobState.COMPLETED || state.isActive) return ""
+        val wantedNow = id in wanted
+        if (state == JobState.FAILED) {
+            val at = retryAt[id]
+            return when {
+                errorCode == EngineError.LINK_EXPIRED -> context.tr("The link expired; refresh the address to continue")
+                wantedNow && at != null && holds.isEmpty() -> {
+                    val secs = ((at - now) / 1000).coerceAtLeast(0)
+                    context.tr("Retrying in") + " ${secs}s (${retries[id] ?: 0}/${retryBudget(id)})"
+                }
+                wantedNow -> PauseReasons.explain(holds) { context.tr(it) }
+                else -> ""
+            }
+        }
+        val reasons = PauseReasons.forItem(wantedNow, terminalOrDone = false, active = false, held = holds)
+        if (!wantedNow && state != JobState.PAUSED) return ""
+        return PauseReasons.explain(reasons) { context.tr(it) }
+    }
+
+    private fun engineRows(allowed: Boolean, holds: List<PauseReason>, now: Long): List<DownloadItem> = engines.flatMap { e ->
         e.rows.value.map { r ->
             synchronized(lock) {
                 val m = meta[r.id] ?: JobMeta(category = Categories.forName(r.fileName, _settings.value.categories))
@@ -1422,6 +1533,7 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
                     saving = r.id in saving,
                     meta = m,
                     blockedByQuota = quotaBlocked && r.id in wanted && !r.state.isTerminal,
+                    pauseReason = whyPaused(r.id, r.state, holds, now, 0),
                 )
             }
         }
@@ -1436,6 +1548,7 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
             val caps = cm.getNetworkCapabilities(n)
             online = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
             metered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) != true
+            vpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
         }
         cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
@@ -1443,6 +1556,7 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
                 currentNetwork = network
                 online = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                vpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                 if (previous != null && previous != network) {
                     // Wi-Fi <-> mobile handover: sockets on the old network are
                     // dead. Pause running jobs; the PAUSED event resumes them on
@@ -1465,6 +1579,24 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
                 }
             }
         })
+    }
+
+    /** Battery level and charging state for the low-battery pause. Sticky broadcast: no polling. */
+    private fun watchBattery() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, intent: Intent) {
+                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                batteryPercent = if (level >= 0 && scale > 0) level * 100 / scale else -1
+                val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL ||
+                    intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
+                if (_settings.value.pauseOnLowBattery) scope.launch { reconcile() }
+            }
+        }
+        runCatching {
+            ContextCompat.registerReceiver(context, receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED)
+        }.onFailure { Log.w(TAG, "battery watch unavailable", it) }
     }
 
     private fun kickRunning() {
