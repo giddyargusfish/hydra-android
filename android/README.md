@@ -9,6 +9,10 @@ Download Manager. Feature status: [docs/port-plan.md](../docs/port-plan.md).
   `hya-ffi` (libhydra, MIT OR Apache-2.0) and must never depend on the GPL
   crates (hya-cli, hya-gui, hya-host, hya-updater). CI checks this.
 - `android/` (Gradle): Kotlin + Jetpack Compose app, module `:app`.
+  **GPL-3.0-or-later** since 0.5.0 (it bundles youtubedl-android/yt-dlp/ffmpeg
+  and libtorrent4j); see [LICENSING.md](../LICENSING.md) and
+  [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The engine side
+  (`hydra-jni`, `hya-*`) stays MIT OR Apache-2.0.
 
 ## Build locally
 

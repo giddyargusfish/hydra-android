@@ -2,7 +2,8 @@
 name = "hydra-jni"
 version = "0.1.0"
 edition.workspace = true
-# Permissive, like hya-ffi. This crate is linked into the HydraNG Android app,
+# Permissive, like hya-ffi, even though the HydraNG app around it is
+# GPL-3.0-or-later since 0.5.0. This crate is linked into the HydraNG Android app,
 # so it must NEVER depend on hya-cli, hya-gui, hya-host or hya-updater (GPL).
 # CI enforces this with a `cargo tree` check (see .github/workflows/android.yml).
 license = "MIT OR Apache-2.0"
