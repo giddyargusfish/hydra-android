@@ -88,7 +88,7 @@ pub(crate) unsafe fn engine_cfg(p: *const hydra_engine_config_t) -> Result<Engin
         out.max_jobs = c.max_jobs.min(4096) as usize;
     }
     if c.max_connections != 0 {
-        out.max_connections = c.max_connections.min(64) as usize;
+        out.max_connections = c.max_connections.min(crate::MAX_CONNECTIONS_CEILING) as usize;
     }
     if c.max_retries != 0 {
         out.max_retries = c.max_retries.min(64);
@@ -373,7 +373,7 @@ pub(crate) unsafe fn job_cfg_from(
             withheld_headers: Vec::new(),
             proxy,
             checksum,
-            max_connections: c.max_connections.min(64) as usize,
+            max_connections: c.max_connections.min(crate::MAX_CONNECTIONS_CEILING) as usize,
             max_retries: if c.max_retries == 0 {
                 engine.max_retries
             } else {

@@ -2157,7 +2157,11 @@ pub unsafe extern "C" fn hydra_metalink_files(
                     piece_count: pieces.map(|p| p.hashes.len()).unwrap_or(0),
                     mirror_count: f.urls.len(),
                     fetchable_count: f.fetchable_urls().len(),
-                    max_connections: f.default_max_connections.unwrap_or(0).min(64) as u32,
+                    max_connections: f
+                        .default_max_connections
+                        .unwrap_or(0)
+                        .min(crate::MAX_CONNECTIONS_CEILING as usize)
+                        as u32,
                     pieces_tile: u8::from(
                         pieces.is_some_and(|p| f.size.is_some_and(|s| p.covers(s))),
                     ),
@@ -2247,7 +2251,11 @@ pub unsafe extern "C" fn hydra_metalink_mirrors(
                         .unwrap_or_else(hydra_string_t::null),
                     protocol: mem::string_out(&protocol),
                     priority: plan.priority,
-                    max_connections: plan.max_connections.unwrap_or(0).min(64) as u32,
+                    max_connections: plan
+                        .max_connections
+                        .unwrap_or(0)
+                        .min(crate::MAX_CONNECTIONS_CEILING as usize)
+                        as u32,
                     fetchable: 1,
                     reserved: [0; 7],
                 },

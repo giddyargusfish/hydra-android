@@ -252,7 +252,15 @@ pub(crate) fn save(engine: &Arc<Engine>) -> Result<(), Detail> {
                         .cfg
                         .source_plans
                         .iter()
-                        .map(|p| (p.priority, p.max_connections.unwrap_or(0).min(64) as u32))
+                        .map(|p| {
+                            (
+                                p.priority,
+                                p.max_connections
+                                    .unwrap_or(0)
+                                    .min(crate::MAX_CONNECTIONS_CEILING as usize)
+                                    as u32,
+                            )
+                        })
                         .collect(),
                     attested_size: job.cfg.attested_size,
                     // Bounded: the state file is rewritten on every autosave,
@@ -406,7 +414,7 @@ pub(crate) fn restore(engine: &Arc<Engine>) -> Result<usize, Detail> {
             withheld_headers: r.withheld_headers,
             proxy,
             checksum,
-            max_connections: r.max_connections.min(64) as usize,
+            max_connections: r.max_connections.min(crate::MAX_CONNECTIONS_CEILING) as usize,
             max_retries: if r.max_retries == 0 {
                 engine.cfg.max_retries
             } else {

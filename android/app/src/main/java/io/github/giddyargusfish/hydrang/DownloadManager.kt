@@ -162,7 +162,8 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
     private val engine: Long = HydraNative.engineCreate(
         _settings.value.userAgent.ifBlank { "HydraNG/${BuildConfig.VERSION_NAME} (Android)" },
         stateFile.absolutePath,
-        _settings.value.connections,
+        // Engine ceiling is the desktop maximum; each job passes its own count.
+        MAX_CONNECTIONS,
         _settings.value.effectiveSpeedLimit(),
     )
 

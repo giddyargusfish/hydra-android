@@ -429,7 +429,7 @@ data class AppSettings(
                 wifiOnly = o.optBoolean("wifiOnly", base.wifiOnly),
                 maxDownloads = o.optInt("maxDownloads", base.maxDownloads).coerceIn(1, 10),
                 theme = en(ThemeMode.entries.toTypedArray(), "theme", base.theme),
-                connections = o.optInt("connections", base.connections).coerceIn(1, 32),
+                connections = o.optInt("connections", base.connections).coerceIn(1, MAX_CONNECTIONS),
                 maxRetries = o.optInt("maxRetries", base.maxRetries).coerceIn(0, 99),
                 speedLimitOn = o.optBoolean("speedLimitOn", base.speedLimitOn),
                 speedLimitBps = o.optLong("speedLimitBps", base.speedLimitBps).coerceAtLeast(1024),
@@ -508,3 +508,6 @@ data class AppSettings(
         }
     }
 }
+
+/** Desktop Hydra's per-download connection range is 1–256. */
+const val MAX_CONNECTIONS = 256
