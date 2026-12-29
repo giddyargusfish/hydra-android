@@ -794,5 +794,6 @@ This program will not transfer any information to other networked systems unless
 
 - The `hydra` CLI binary is licensed under the **GNU General Public License v3.0 or later** ([GPL-3.0-or-later](LICENSE)).
 - The `hydra-core`, `hya-net` and `hya-ffi` libraries are dual-licensed under **MIT** or **Apache-2.0** ([LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE)).
+- The HydraNG Android app (`android/`) is licensed under **GPL-3.0-or-later**; its JNI bridge `hydra-jni` stays MIT or Apache-2.0 ([android/THIRD-PARTY-NOTICES.md](android/THIRD-PARTY-NOTICES.md)).
 
 For more details, see [LICENSING.md](LICENSING.md) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

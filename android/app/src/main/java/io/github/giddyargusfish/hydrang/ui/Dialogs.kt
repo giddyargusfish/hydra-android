@@ -47,6 +47,16 @@ import io.github.giddyargusfish.hydrang.DuplicateAction
 import io.github.giddyargusfish.hydrang.QueueDef
 import io.github.giddyargusfish.hydrang.SpeedProfile
 import io.github.giddyargusfish.hydrang.formatBytes
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material3.FilterChip
+import io.github.giddyargusfish.hydrang.LinkType
+import io.github.giddyargusfish.hydrang.video.VideoFormat
+import io.github.giddyargusfish.hydrang.video.VideoMeta
+import io.github.giddyargusfish.hydrang.video.VideoRequest
+import io.github.giddyargusfish.hydrang.video.VideoRuntime
 import io.github.giddyargusfish.hydrang.tr
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -63,14 +73,27 @@ fun BigDialog(onDismiss: () -> Unit, content: @Composable () -> Unit) {
     }
 }
 
-/** Desktop "Add URL" + its "Download file info" step, in one phone dialog. */
+/**
+ * Desktop "Add URL" + its "Download file info" step, in one phone dialog,
+ * with a link type (Auto / File / YouTube / Torrent) so one dialog adds plain
+ * files, video-site links (yt-dlp) and torrents.
+ */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun AddUrlDialog(manager: DownloadManager, initialUrl: String, filter: Filter, onDismiss: () -> Unit, onAdded: () -> Unit) {
+fun AddUrlDialog(
+    manager: DownloadManager,
+    initialUrl: String,
+    filter: Filter,
+    onDismiss: () -> Unit,
+    onAdded: () -> Unit,
+    onImportList: (String) -> Unit = {},
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val settings = manager.settings.value
     val queues = manager.queues.value
     var url by remember { mutableStateOf(initialUrl) }
+    var linkType by remember { mutableStateOf(LinkType.AUTO) }
     var name by remember { mutableStateOf("") }
     var nameEdited by remember { mutableStateOf(false) }
     var mirrors by remember { mutableStateOf("") }
@@ -89,37 +112,95 @@ fun AddUrlDialog(manager: DownloadManager, initialUrl: String, filter: Filter, o
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var duplicateOf by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    // Video (yt-dlp) choices, defaulting to Settings > YouTube.
+    var quality by remember { mutableStateOf(settings.ytQuality) }
+    var container by remember { mutableStateOf(settings.ytFormat) }
+    var audioFormat by remember { mutableStateOf(settings.ytAudioFormat) }
+    var subtitles by remember { mutableStateOf(settings.ytSubtitles) }
+    var playlist by remember { mutableStateOf(settings.ytPlaylist) }
+    var videoMeta by remember { mutableStateOf<VideoMeta?>(null) }
+    var formatId by remember { mutableStateOf("") }
+    var picking by remember { mutableStateOf(false) }
 
-    val shownName = if (nameEdited) name else (if (url.isNotBlank()) manager.suggestedName(url) else "")
+    val effective = if (linkType == LinkType.AUTO) manager.detectType(url) else linkType
+    val shownName = if (nameEdited) name else (if (url.isNotBlank() && effective == LinkType.FILE) manager.suggestedName(url) else "")
+
+    val openTorrent = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            busy = true
+            scope.launch {
+                val r = withContext(Dispatchers.IO) {
+                    val local = java.io.File(context.cacheDir, "add-${System.currentTimeMillis()}.torrent")
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)!!.use { i -> local.outputStream().use { i.copyTo(it) } }
+                        manager.addTorrentFile(local, settings.startImmediately, queue, category, description)
+                    }.getOrElse { AddResult.Failed(it.message ?: "Could not read the file") }.also { local.delete() }
+                }
+                busy = false
+                when (r) {
+                    is AddResult.Added -> { onAdded(); onDismiss() }
+                    is AddResult.Failed -> error = r.message
+                    else -> onDismiss()
+                }
+            }
+        }
+    }
+    val importList = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch {
+            val text = withContext(Dispatchers.IO) {
+                runCatching { context.contentResolver.openInputStream(uri)!!.use { it.readBytes().decodeToString() } }.getOrNull()
+            }
+            if (text != null) { onDismiss(); onImportList(text) } else error = context.tr("Could not read the file")
+        }
+    }
+
+    fun handle(r: AddResult, startNow: Boolean) {
+        busy = false
+        when (r) {
+            is AddResult.Added -> { onAdded(); onDismiss() }
+            is AddResult.Failed -> error = r.message
+            is AddResult.Duplicate -> duplicateOf = r.fileName to startNow
+            AddResult.Skipped -> onDismiss()
+        }
+    }
 
     fun submit(startNow: Boolean, duplicate: DuplicateAction? = null) {
         busy = true
         error = null
+        val link = url.trim()
         scope.launch {
-            if (manager.isMetalink(url.trim())) {
-                val (n, err) = withContext(Dispatchers.IO) { manager.addMetalink(url.trim(), startNow, queue, category) }
-                busy = false
-                if (n > 0) { onAdded(); onDismiss() } else error = err
-                return@launch
-            }
-            val r = withContext(Dispatchers.IO) {
-                manager.add(
-                    AddRequest(
-                        urls = listOf(url) + mirrors.lines().map { it.trim() }.filter { it.isNotEmpty() },
-                        fileName = shownName.ifBlank { null },
-                        category = category, queue = queue, startNow = startNow, description = description,
-                        user = user, password = password, referer = referer, cookie = cookie, connections = connections,
-                        speedLimit = (limitKb.toLongOrNull() ?: 0) * 1024, checksumAlgo = algo, checksumHex = hex,
-                        duplicate = duplicate,
-                    ),
-                )
-            }
-            busy = false
-            when (r) {
-                is AddResult.Added -> { onAdded(); onDismiss() }
-                is AddResult.Failed -> error = r.message
-                is AddResult.Duplicate -> duplicateOf = r.fileName to startNow
-                AddResult.Skipped -> onDismiss()
+            when (effective) {
+                LinkType.TORRENT -> handle(withContext(Dispatchers.IO) { manager.addTorrentLink(link, startNow, queue, category, description) }, startNow)
+                LinkType.VIDEO -> {
+                    val req = VideoRequest.fromSettings(link, settings).copy(
+                        title = videoMeta?.title ?: "", quality = quality, formatId = formatId, container = container,
+                        audioFormat = audioFormat, subtitles = subtitles, playlist = playlist, referer = referer, cookie = cookie,
+                        userAgent = settings.userAgent, category = category, queue = queue, startNow = startNow,
+                        description = description, speedLimit = (limitKb.toLongOrNull() ?: 0) * 1024,
+                    )
+                    handle(withContext(Dispatchers.IO) { manager.addVideo(req) }, startNow)
+                }
+                else -> {
+                    if (manager.isMetalink(link)) {
+                        val (n, err) = withContext(Dispatchers.IO) { manager.addMetalink(link, startNow, queue, category) }
+                        busy = false
+                        if (n > 0) { onAdded(); onDismiss() } else error = err
+                        return@launch
+                    }
+                    val r = withContext(Dispatchers.IO) {
+                        manager.add(
+                            AddRequest(
+                                urls = listOf(link) + mirrors.lines().map { it.trim() }.filter { it.isNotEmpty() },
+                                fileName = shownName.ifBlank { null },
+                                category = category, queue = queue, startNow = startNow, description = description,
+                                user = user, password = password, referer = referer, cookie = cookie, connections = connections,
+                                speedLimit = (limitKb.toLongOrNull() ?: 0) * 1024, checksumAlgo = algo, checksumHex = hex,
+                                duplicate = duplicate,
+                            ),
+                        )
+                    }
+                    handle(r, startNow)
+                }
             }
         }
     }
@@ -128,37 +209,94 @@ fun AddUrlDialog(manager: DownloadManager, initialUrl: String, filter: Filter, o
         Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp)) {
             Text(tr("Add new download"), style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.padding(4.dp))
-            TextRow("Address (URL)", url) { url = it; error = null }
-            TextRow("Save as", shownName) { name = it; nameEdited = true }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                LinkType.entries.forEach { t ->
+                    FilterChip(selected = linkType == t, onClick = { linkType = t; error = null }, label = { Text(tr(t.label)) })
+                }
+            }
+            TextRow(if (effective == LinkType.TORRENT) "Magnet link or .torrent address" else "Address (URL)", url) {
+                url = it; error = null; videoMeta = null; formatId = ""
+            }
+            if (linkType == LinkType.AUTO && url.isNotBlank()) {
+                Text(tr("Detected") + ": " + tr(effective.label), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(onClick = {
+                    val clip = clipboardText(context).trim()
+                    if (clip.isNotEmpty()) { url = clip.lines().first().trim(); videoMeta = null; formatId = "" }
+                }) { Text(tr("Paste")) }
+                TextButton(enabled = !busy, onClick = { openTorrent.launch(arrayOf("application/x-bittorrent", "application/octet-stream", "*/*")) }) { Text(tr("Open .torrent")) }
+                TextButton(enabled = !busy, onClick = { importList.launch(arrayOf("text/*", "application/json", "*/*")) }) { Text(tr("Import List")) }
+            }
+            if (effective == LinkType.FILE) TextRow("Save as", shownName) { name = it; nameEdited = true }
             ChoiceRow("Category", category, listOf<String?>(null) + settings.categories.map { it.name }, { if (it == null) tr("Automatic (by file type)") else tr(it) }) { category = it }
             ChoiceRow("Queue", queue, listOf<String?>(null) + queues.map { it.name }, { if (it == null) tr("None") else tr(it) }) { queue = it }
+            if (effective == LinkType.VIDEO) {
+                SectionHeader("Video")
+                videoMeta?.let { m ->
+                    Text(m.title, style = MaterialTheme.typography.titleSmall)
+                    val dur = if (m.durationSec > 0) " · %d:%02d".format(m.durationSec / 60, m.durationSec % 60) else ""
+                    Text(listOf(m.uploader, m.extractor).filter { it.isNotBlank() }.joinToString(" · ") + dur, style = MaterialTheme.typography.bodySmall)
+                }
+                ChoiceRow("Quality", quality, VIDEO_QUALITIES, { qualityLabel(it) }) { quality = it; formatId = "" }
+                if (quality == "audio") {
+                    ChoiceRow("Audio format", audioFormat, listOf("m4a", "mp3", "opus"), { it }) { audioFormat = it }
+                } else {
+                    ChoiceRow("Container", container, listOf("mp4", "mkv", "webm"), { it }) { container = it }
+                }
+                if (formatId.isNotBlank()) {
+                    val f = videoMeta?.formats?.firstOrNull { it.id == formatId }
+                    InfoLine(tr("Format"), f?.label() ?: formatId)
+                }
+                Row {
+                    TextButton(enabled = url.isNotBlank() && !busy, onClick = {
+                        busy = true
+                        error = null
+                        scope.launch {
+                            val r = withContext(Dispatchers.IO) { runCatching { VideoRuntime.info(context, url.trim(), settings) } }
+                            busy = false
+                            r.onSuccess { videoMeta = it; picking = true }
+                                .onFailure { error = it.message?.lines()?.lastOrNull { l -> l.isNotBlank() } ?: context.tr("Could not read the video information") }
+                        }
+                    }) { Text(tr(if (videoMeta == null) "Choose format…" else "Formats…")) }
+                    if (formatId.isNotBlank()) TextButton(onClick = { formatId = "" }) { Text(tr("Automatic format")) }
+                }
+                SwitchRow("Download subtitles", subtitles) { subtitles = it }
+                SwitchRow("Whole playlist", playlist) { playlist = it }
+            }
             TextButton(onClick = { more = !more }) { Text(tr(if (more) "Fewer options" else "More options")) }
             if (more) {
-                TextRow("Mirrors (one address per line)", mirrors, singleLine = false) { mirrors = it }
                 TextRow("Description", description) { description = it }
-                Row {
-                    TextRow("Login", user, Modifier.weight(1f)) { user = it }
-                    Spacer(Modifier.width(8.dp))
-                    TextRow("Password", password, Modifier.weight(1f), password = true) { password = it }
-                }
-                TextRow("Referer", referer) { referer = it }
-                TextRow("Cookie", cookie) { cookie = it }
-                ChoiceRow("Connections", connections, listOf(0, 1, 2, 4, 8, 16, 32), { if (it == 0) tr("Default") + " (${settings.connections})" else "$it" }) { connections = it }
-                TextRow("Speed limit for this file (KB/s, empty = none)", limitKb, number = true) { limitKb = it.filter(Char::isDigit) }
-                ChoiceRow("Checksum", algo, ChecksumAlgo.entries.toList(), { tr(it.label) }) { algo = it }
-                if (algo != ChecksumAlgo.NONE) TextRow("Expected digest (hex)", hex) { hex = it.trim() }
-                TextButton(enabled = url.isNotBlank() && !busy, onClick = {
-                    busy = true
-                    scope.launch {
-                        val found = withContext(Dispatchers.IO) { Checksums.lookupRemote(url.trim(), shownName) }
-                        busy = false
-                        if (found != null) {
-                            algo = found.first; hex = found.second
-                        } else {
-                            error = context.tr("The server publishes no checksum for this file.")
-                        }
+                if (effective == LinkType.FILE) {
+                    TextRow("Mirrors (one address per line)", mirrors, singleLine = false) { mirrors = it }
+                    Row {
+                        TextRow("Login", user, Modifier.weight(1f)) { user = it }
+                        Spacer(Modifier.width(8.dp))
+                        TextRow("Password", password, Modifier.weight(1f), password = true) { password = it }
                     }
-                }) { Text(tr("Look up checksum on the server")) }
+                }
+                if (effective != LinkType.TORRENT) {
+                    TextRow("Referer", referer) { referer = it }
+                    TextRow("Cookie", cookie) { cookie = it }
+                    TextRow("Speed limit for this file (KB/s, empty = none)", limitKb, number = true) { limitKb = it.filter(Char::isDigit) }
+                }
+                if (effective == LinkType.FILE) {
+                    ChoiceRow("Connections", connections, listOf(0, 1, 2, 4, 8, 16, 32), { if (it == 0) tr("Default") + " (${settings.connections})" else "$it" }) { connections = it }
+                    ChoiceRow("Checksum", algo, ChecksumAlgo.entries.toList(), { tr(it.label) }) { algo = it }
+                    if (algo != ChecksumAlgo.NONE) TextRow("Expected digest (hex)", hex) { hex = it.trim() }
+                    TextButton(enabled = url.isNotBlank() && !busy, onClick = {
+                        busy = true
+                        scope.launch {
+                            val found = withContext(Dispatchers.IO) { Checksums.lookupRemote(url.trim(), shownName) }
+                            busy = false
+                            if (found != null) {
+                                algo = found.first; hex = found.second
+                            } else {
+                                error = context.tr("The server publishes no checksum for this file.")
+                            }
+                        }
+                    }) { Text(tr("Look up checksum on the server")) }
+                }
             }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Spacer(Modifier.padding(6.dp))
@@ -171,8 +309,62 @@ fun AddUrlDialog(manager: DownloadManager, initialUrl: String, filter: Filter, o
         }
     }
 
+    if (picking) videoMeta?.let { m ->
+        FormatPickerDialog(m, formatId, onDismiss = { picking = false }) { f ->
+            picking = false
+            formatId = f.id
+            if (!f.hasVideo) quality = "audio" else if (quality == "audio") quality = "best"
+        }
+    }
     duplicateOf?.let { (n, startNow) -> DuplicateDialog(n, onDismiss = { duplicateOf = null }) { choice -> duplicateOf = null; submit(startNow, choice) } }
 }
+
+val VIDEO_QUALITIES = listOf("best", "2160", "1440", "1080", "720", "480", "360", "audio")
+
+@Composable
+fun qualityLabel(q: String): String = when (q) {
+    "best" -> tr("Best available")
+    "audio" -> tr("Audio only")
+    else -> "${q}p"
+}
+
+/** The format picker: every rendition yt-dlp lists, video first, highest first. */
+@Composable
+fun FormatPickerDialog(meta: VideoMeta, current: String, onDismiss: () -> Unit, onPick: (VideoFormat) -> Unit) {
+    val list = meta.formats.sortedWith(compareByDescending<VideoFormat> { it.hasVideo }.thenByDescending { it.height }.thenByDescending { it.tbr })
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("Choose format")) },
+        text = {
+            Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState())) {
+                Text(meta.title, style = MaterialTheme.typography.bodySmall)
+                if (list.isEmpty()) Text(tr("yt-dlp listed no formats for this link."))
+                list.forEach { f ->
+                    Row(
+                        Modifier.fillMaxWidth().clickable { onPick(f) }.padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = f.id == current, onClick = { onPick(f) })
+                        Column(Modifier.weight(1f)) {
+                            Text(f.label(), style = MaterialTheme.typography.bodyMedium)
+                            val extra = listOfNotNull(
+                                if (f.size > 0) formatBytes(f.size) else null,
+                                if (f.hasVideo && !f.hasAudio) context().tr("video only, best audio is added") else null,
+                                "id ${f.id}",
+                            ).joinToString(" · ")
+                            Text(extra, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Cancel")) } },
+    )
+}
+
+@Composable
+private fun context() = LocalContext.current
 
 @Composable
 fun DuplicateDialog(fileName: String, onDismiss: () -> Unit, onChoose: (DuplicateAction) -> Unit) {

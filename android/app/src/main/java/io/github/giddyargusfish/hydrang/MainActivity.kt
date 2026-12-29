@@ -3,6 +3,7 @@ package io.github.giddyargusfish.hydrang
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -52,7 +53,7 @@ class MainActivity : ComponentActivity() {
                 }
             } else {
                 val settings by m.settings.collectAsState()
-                HydraTheme(settings.theme) {
+                HydraTheme(settings.theme, settings.palette, settings.dynamicColor, settings.uiScale) {
                     HydraAppUi(m, incoming, onFirstDownload = ::askForNotifications)
                 }
             }
@@ -78,13 +79,32 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
+        // A .torrent file opened from a file manager or browser download, or shared.
+        val stream: Uri? = when (intent?.action) {
+            Intent.ACTION_VIEW -> intent.data?.takeIf { it.scheme == "content" || it.scheme == "file" }
+            Intent.ACTION_SEND -> if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                else @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            else -> null
+        }
+        if (stream != null) {
+            incoming.value = Incoming(torrent = stream)
+            return
+        }
+        // magnet: links from a browser or another app.
+        val data = intent?.dataString
+        if (intent?.action == Intent.ACTION_VIEW && data != null && data.startsWith("magnet:", true)) {
+            incoming.value = Incoming(url = data)
+            return
+        }
         val text = when (intent?.action) {
             Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
             Intent.ACTION_VIEW -> intent.dataString
             else -> null
         } ?: return
         val urls = Batch.extractUrls(text)
+        val magnet = Regex("magnet:\\?[^\\s\"'<>]+", RegexOption.IGNORE_CASE).find(text)?.value
         when {
+            magnet != null && urls.isEmpty() -> incoming.value = Incoming(url = magnet)
             urls.size > 1 -> incoming.value = Incoming(batch = text)
             urls.size == 1 -> {
                 lastClipboardOffer = urls[0]

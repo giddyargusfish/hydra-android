@@ -159,6 +159,22 @@ data class SiteLogin(val host: String, val user: String, val password: String)
 
 enum class ThemeMode(val label: String) { SYSTEM("System default"), LIGHT("Light"), DARK("Dark") }
 
+/** Accent palettes (Settings > Appearance). HYDRA is the desktop's blue. */
+enum class Palette(val label: String) { HYDRA("Hydra"), OCEAN("Ocean"), FOREST("Forest"), PLUM("Plum"), SUNSET("Sunset") }
+
+/** What kind of link the Add Download dialog treats the text as. */
+enum class LinkType(val label: String) { AUTO("Auto"), FILE("File"), VIDEO("YouTube"), TORRENT("Torrent") }
+
+/** yt-dlp release channel for self-updates. */
+enum class YtdlpChannel(val label: String, val repo: String) {
+    STABLE("Stable", "yt-dlp/yt-dlp"),
+    NIGHTLY("Nightly", "yt-dlp/yt-dlp-nightly-builds"),
+    MASTER("Master", "yt-dlp/yt-dlp-master-builds"),
+}
+
+/** BitTorrent protocol encryption, as libtorrent's in/out policies. */
+enum class BtEncryption(val label: String) { PREFER("Prefer encryption"), REQUIRE("Require encryption"), DISABLE("Disable encryption") }
+
 enum class DuplicateAction(val label: String) {
     ASK("Ask me"),
     RENAME("Add a number to the name"),
@@ -180,7 +196,8 @@ enum class SortKey(val label: String) {
 /** Table columns, as on the desktop. */
 enum class Column(val label: String, val widthDp: Int) {
     NAME("File Name", 220), QUEUE("Q", 44), SIZE("Size", 90), STATUS("Status", 120),
-    TIME_LEFT("Time left", 90), RATE("Transfer rate", 100), LAST_TRY("Last Try", 130), DESCRIPTION("Description", 160),
+    TIME_LEFT("Time left", 90), RATE("Transfer rate", 100), DOWNLOADED("Downloaded", 100), LAST_TRY("Last Try", 130),
+    TYPE("Type", 80), DESCRIPTION("Description", 160),
 }
 
 enum class ChecksumAlgo(val label: String, val ffi: Int, val javaName: String?, val hexLen: Int) {
@@ -305,6 +322,57 @@ data class AppSettings(
     val quotaOn: Boolean = false,
     val quotaMb: Long = 500,
     val quotaHours: Long = 24,
+    // ---- 0.5.0: General ----
+    /** Fewer connections per download on metered (mobile) networks, the full count on unmetered ones. */
+    val adaptiveConnections: Boolean = true,
+    /** Only download between [windowStartHour] and [windowEndHour] (local time). */
+    val windowOn: Boolean = false,
+    val windowStartHour: Int = 1,
+    val windowEndHour: Int = 7,
+    /** Accept links from the Hydra browser extension on 127.0.0.1 (testing). */
+    val receiverOn: Boolean = false,
+    val batteryAsked: Boolean = false,
+    // ---- Torrents ----
+    val btDht: Boolean = true,
+    val btLsd: Boolean = true,
+    val btUpnp: Boolean = true,
+    val btEncryption: BtEncryption = BtEncryption.PREFER,
+    val btMaxPeers: Int = 200,
+    val btPeersPerTorrent: Int = 60,
+    val btDownBps: Long = 0,
+    val btUpBps: Long = 0,
+    val btListenPort: Int = 6881,
+    val btSeed: Boolean = true,
+    val btSeedRatio: Float = 1.0f,
+    val btSeedMinutes: Int = 0,
+    val btSequential: Boolean = false,
+    // ---- YouTube / video ----
+    /** "best", "2160", "1440", "1080", "720", "480", "360" or "audio". */
+    val ytQuality: String = "best",
+    /** Container for video: mp4, mkv or webm. */
+    val ytFormat: String = "mp4",
+    /** Audio-only format: m4a, mp3 or opus. */
+    val ytAudioFormat: String = "m4a",
+    val ytSubtitles: Boolean = false,
+    val ytSubLangs: String = "en.*",
+    val ytAutoSubs: Boolean = false,
+    val ytEmbedSubs: Boolean = true,
+    val ytEmbedThumb: Boolean = true,
+    val ytEmbedMeta: Boolean = true,
+    val ytSponsorBlock: Boolean = false,
+    val ytSponsorCats: String = "sponsor,selfpromo,interaction",
+    val ytPlaylist: Boolean = false,
+    val ytFragments: Int = 4,
+    val ytChannel: YtdlpChannel = YtdlpChannel.STABLE,
+    val ytAutoUpdate: Boolean = true,
+    // ---- Appearance ----
+    val dynamicColor: Boolean = false,
+    val palette: Palette = Palette.HYDRA,
+    val showCategoriesButton: Boolean = true,
+    /** Toolbar button order (ids); missing ids go at the end. */
+    val toolOrder: List<String> = emptyList(),
+    /** UI scale (View > Scale): 0.85 … 1.3. */
+    val uiScale: Float = 1f,
 ) {
     fun effectiveSpeedLimit(): Long = if (speedLimitOn) speedLimitBps else 0
 
@@ -329,6 +397,20 @@ data class AppSettings(
         .put("logins", JSONArray().apply { logins.forEach { put(JSONObject().put("host", it.host).put("user", it.user).put("password", if (secrets) it.password else "")) } })
         .put("categories", Categories.toJson(categories))
         .put("quotaOn", quotaOn).put("quotaMb", quotaMb).put("quotaHours", quotaHours)
+        .put("adaptiveConnections", adaptiveConnections).put("windowOn", windowOn)
+        .put("windowStartHour", windowStartHour).put("windowEndHour", windowEndHour)
+        .put("receiverOn", receiverOn).put("batteryAsked", batteryAsked)
+        .put("btDht", btDht).put("btLsd", btLsd).put("btUpnp", btUpnp).put("btEncryption", btEncryption.name)
+        .put("btMaxPeers", btMaxPeers).put("btPeersPerTorrent", btPeersPerTorrent).put("btDownBps", btDownBps).put("btUpBps", btUpBps)
+        .put("btListenPort", btListenPort).put("btSeed", btSeed).put("btSeedRatio", btSeedRatio.toDouble())
+        .put("btSeedMinutes", btSeedMinutes).put("btSequential", btSequential)
+        .put("ytQuality", ytQuality).put("ytFormat", ytFormat).put("ytAudioFormat", ytAudioFormat)
+        .put("ytSubtitles", ytSubtitles).put("ytSubLangs", ytSubLangs).put("ytAutoSubs", ytAutoSubs).put("ytEmbedSubs", ytEmbedSubs)
+        .put("ytEmbedThumb", ytEmbedThumb).put("ytEmbedMeta", ytEmbedMeta).put("ytSponsorBlock", ytSponsorBlock)
+        .put("ytSponsorCats", ytSponsorCats).put("ytPlaylist", ytPlaylist).put("ytFragments", ytFragments)
+        .put("ytChannel", ytChannel.name).put("ytAutoUpdate", ytAutoUpdate)
+        .put("dynamicColor", dynamicColor).put("palette", palette.name).put("showCategoriesButton", showCategoriesButton)
+        .put("toolOrder", JSONArray(toolOrder)).put("uiScale", uiScale.toDouble())
 
     companion object {
         fun fromJson(o: JSONObject, base: AppSettings = AppSettings()): AppSettings {
@@ -383,6 +465,45 @@ data class AppSettings(
                 quotaOn = o.optBoolean("quotaOn", base.quotaOn),
                 quotaMb = o.optLong("quotaMb", base.quotaMb).coerceAtLeast(1),
                 quotaHours = o.optLong("quotaHours", base.quotaHours).coerceAtLeast(1),
+                adaptiveConnections = o.optBoolean("adaptiveConnections", base.adaptiveConnections),
+                windowOn = o.optBoolean("windowOn", base.windowOn),
+                windowStartHour = o.optInt("windowStartHour", base.windowStartHour).coerceIn(0, 23),
+                windowEndHour = o.optInt("windowEndHour", base.windowEndHour).coerceIn(0, 23),
+                receiverOn = o.optBoolean("receiverOn", base.receiverOn),
+                batteryAsked = o.optBoolean("batteryAsked", base.batteryAsked),
+                btDht = o.optBoolean("btDht", base.btDht),
+                btLsd = o.optBoolean("btLsd", base.btLsd),
+                btUpnp = o.optBoolean("btUpnp", base.btUpnp),
+                btEncryption = en(BtEncryption.entries.toTypedArray(), "btEncryption", base.btEncryption),
+                btMaxPeers = o.optInt("btMaxPeers", base.btMaxPeers).coerceIn(10, 2000),
+                btPeersPerTorrent = o.optInt("btPeersPerTorrent", base.btPeersPerTorrent).coerceIn(2, 500),
+                btDownBps = o.optLong("btDownBps", base.btDownBps).coerceAtLeast(0),
+                btUpBps = o.optLong("btUpBps", base.btUpBps).coerceAtLeast(0),
+                btListenPort = o.optInt("btListenPort", base.btListenPort).coerceIn(0, 65535),
+                btSeed = o.optBoolean("btSeed", base.btSeed),
+                btSeedRatio = o.optDouble("btSeedRatio", base.btSeedRatio.toDouble()).toFloat().coerceIn(0f, 100f),
+                btSeedMinutes = o.optInt("btSeedMinutes", base.btSeedMinutes).coerceIn(0, 100_000),
+                btSequential = o.optBoolean("btSequential", base.btSequential),
+                ytQuality = o.optString("ytQuality", base.ytQuality),
+                ytFormat = o.optString("ytFormat", base.ytFormat),
+                ytAudioFormat = o.optString("ytAudioFormat", base.ytAudioFormat),
+                ytSubtitles = o.optBoolean("ytSubtitles", base.ytSubtitles),
+                ytSubLangs = o.optString("ytSubLangs", base.ytSubLangs),
+                ytAutoSubs = o.optBoolean("ytAutoSubs", base.ytAutoSubs),
+                ytEmbedSubs = o.optBoolean("ytEmbedSubs", base.ytEmbedSubs),
+                ytEmbedThumb = o.optBoolean("ytEmbedThumb", base.ytEmbedThumb),
+                ytEmbedMeta = o.optBoolean("ytEmbedMeta", base.ytEmbedMeta),
+                ytSponsorBlock = o.optBoolean("ytSponsorBlock", base.ytSponsorBlock),
+                ytSponsorCats = o.optString("ytSponsorCats", base.ytSponsorCats),
+                ytPlaylist = o.optBoolean("ytPlaylist", base.ytPlaylist),
+                ytFragments = o.optInt("ytFragments", base.ytFragments).coerceIn(1, 16),
+                ytChannel = en(YtdlpChannel.entries.toTypedArray(), "ytChannel", base.ytChannel),
+                ytAutoUpdate = o.optBoolean("ytAutoUpdate", base.ytAutoUpdate),
+                dynamicColor = o.optBoolean("dynamicColor", base.dynamicColor),
+                palette = en(Palette.entries.toTypedArray(), "palette", base.palette),
+                showCategoriesButton = o.optBoolean("showCategoriesButton", base.showCategoriesButton),
+                toolOrder = o.optJSONArray("toolOrder")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: base.toolOrder,
+                uiScale = o.optDouble("uiScale", base.uiScale.toDouble()).toFloat().coerceIn(0.8f, 1.4f),
             )
         }
     }

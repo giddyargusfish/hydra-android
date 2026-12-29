@@ -181,8 +181,10 @@ class ActionReceiver : BroadcastReceiver() {
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == ACTION_PAUSE_ALL) {
-            DownloadManager.get(context).pauseAll()
+        when (intent.action) {
+            ACTION_PAUSE_ALL -> DownloadManager.get(context).pauseAll()
+            ExtensionReceiver.ACTION_APPROVE -> ExtensionReceiver.answer(context, intent.getIntExtra(ExtensionReceiver.EXTRA_REQUEST, -1), true)
+            ExtensionReceiver.ACTION_DECLINE -> ExtensionReceiver.answer(context, intent.getIntExtra(ExtensionReceiver.EXTRA_REQUEST, -1), false)
         }
     }
 }

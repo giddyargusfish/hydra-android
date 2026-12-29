@@ -33,3 +33,6 @@
 /plugins/bundled/
 
 /scripts/plugins/__pycache__/
+
+# Public signing key for yt-dlp release verification (not a secret).
+!android/app/src/main/assets/ytdlp/public.key

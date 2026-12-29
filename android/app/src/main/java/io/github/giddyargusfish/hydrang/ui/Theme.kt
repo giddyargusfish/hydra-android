@@ -23,6 +23,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import io.github.giddyargusfish.hydrang.Categories
 import io.github.giddyargusfish.hydrang.ThemeMode
+import io.github.giddyargusfish.hydrang.Palette
+import android.os.Build
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 
 /*
  * Hydra's desktop palette (Windows 11 dialog style: #F0F0F0 chrome, white
@@ -73,7 +80,7 @@ private fun scheme(c: HydraColors): ColorScheme = if (c.dark) {
     )
 } else {
     lightColorScheme(
-        primary = Color(0xFF0078D7), onPrimary = Color.White, primaryContainer = c.selection, onPrimaryContainer = c.text,
+        primary = c.accent, onPrimary = Color.White, primaryContainer = c.selection, onPrimaryContainer = c.text,
         secondary = c.accent, secondaryContainer = c.selection, onSecondaryContainer = c.text,
         background = c.chrome, onBackground = c.text, surface = c.surface, onSurface = c.text,
         surfaceVariant = c.chrome, onSurfaceVariant = c.dim, outline = c.border, outlineVariant = c.grid,
@@ -82,17 +89,59 @@ private fun scheme(c: HydraColors): ColorScheme = if (c.dark) {
     )
 }
 
+/** Accent (light, dark) for each palette in Settings > Appearance. */
+private fun accents(p: Palette): Pair<Color, Color> = when (p) {
+    Palette.HYDRA -> Color(0xFF0078D7) to Color(0xFF4CA0E8)
+    Palette.OCEAN -> Color(0xFF00838F) to Color(0xFF4DD0E1)
+    Palette.FOREST -> Color(0xFF2E7D32) to Color(0xFF81C784)
+    Palette.PLUM -> Color(0xFF7B1FA2) to Color(0xFFCE93D8)
+    Palette.SUNSET -> Color(0xFFE65100) to Color(0xFFFFB74D)
+}
+
+private fun blend(a: Color, b: Color, t: Float) = Color(
+    red = a.red + (b.red - a.red) * t, green = a.green + (b.green - a.green) * t, blue = a.blue + (b.blue - a.blue) * t, alpha = 1f,
+)
+
+/** The palette's colours, keeping Hydra's neutral chrome. */
+fun hydraColors(dark: Boolean, palette: Palette): HydraColors {
+    val base = if (dark) DarkHydra else LightHydra
+    if (palette == Palette.HYDRA) return base
+    val (l, d) = accents(palette)
+    val accent = if (dark) d else l
+    return base.copy(
+        accent = accent,
+        selection = blend(base.surface, accent, if (dark) 0.35f else 0.22f),
+        hover = blend(base.surface, accent, if (dark) 0.18f else 0.10f),
+        chunk = accent,
+        chunkTrack = blend(base.surface, accent, 0.15f),
+    )
+}
+
 @Composable
-fun HydraTheme(mode: ThemeMode, content: @Composable () -> Unit) {
+fun HydraTheme(mode: ThemeMode, content: @Composable () -> Unit) =
+    HydraTheme(mode, Palette.HYDRA, dynamicColor = false, scale = 1f, content = content)
+
+@Composable
+fun HydraTheme(mode: ThemeMode, palette: Palette, dynamicColor: Boolean, scale: Float, content: @Composable () -> Unit) {
     val dark = when (mode) {
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
         ThemeMode.LIGHT -> false
         ThemeMode.DARK -> true
     }
-    val colors = if (dark) DarkHydra else LightHydra
-    androidx.compose.runtime.CompositionLocalProvider(LocalHydra provides colors) {
+    val context = LocalContext.current
+    var colors = hydraColors(dark, palette)
+    var cs = scheme(colors)
+    // Material You (Android 12+): wallpaper colours for the accent.
+    if (dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val dyn = if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        colors = colors.copy(accent = dyn.primary, selection = dyn.primaryContainer, hover = dyn.secondaryContainer, chunk = dyn.primary, chunkTrack = dyn.surfaceVariant)
+        cs = scheme(colors).copy(primary = dyn.primary, onPrimary = dyn.onPrimary, primaryContainer = dyn.primaryContainer, onPrimaryContainer = dyn.onPrimaryContainer)
+    }
+    val density = LocalDensity.current
+    val scaled = Density(density.density * scale.coerceIn(0.8f, 1.4f), density.fontScale)
+    androidx.compose.runtime.CompositionLocalProvider(LocalHydra provides colors, LocalDensity provides scaled) {
         MaterialTheme(
-            colorScheme = scheme(colors),
+            colorScheme = cs,
             // Win11 dialogs: small radii.
             shapes = Shapes(
                 extraSmall = RoundedCornerShape(2.dp), small = RoundedCornerShape(4.dp), medium = RoundedCornerShape(6.dp),

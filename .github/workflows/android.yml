@@ -49,16 +49,33 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
-      # The app may link only permissive crates. hydra-jni -> hya-ffi -> core/net.
+      # The app itself is GPL-3.0-or-later (it bundles youtubedl-android,
+      # ffmpeg, mutagen), but libhydrang.so must stay MIT/Apache:
+      # hydra-jni -> hya-ffi -> core/net only, never a GPL crate.
       - name: Licence guard (no GPL crates in hydra-jni)
         run: |
           set -euo pipefail
-          deps="$(cargo tree -p hydra-jni -e normal --prefix none --format '{p}' | sort -u)"
+          deps="$(cargo tree -p hydra-jni -e normal,build --prefix none --format '{p}|{l}' | sort -u)"
+          status=0
           if echo "$deps" | grep -E '^hya-(cli|gui|host|updater) '; then
-            echo "::error::hydra-jni pulls in a GPL crate"
-            exit 1
+            echo "::error::hydra-jni pulls in a GPL Hydra crate"
+            status=1
           fi
-          echo "OK: no GPL crates."
+          # Any crate whose licence expression is GPL/LGPL/AGPL-only (no OR alternative).
+          # (a dual "MIT OR GPL" style expression is fine: the permissive branch applies)
+          if echo "$deps" | grep -E '\|(A|L)?GPL-[0-9.]+(-only|-or-later)?$'; then
+            echo "::error::hydra-jni depends on a copyleft-only crate"
+            status=1
+          fi
+          for c in hydra-jni hya-ffi hya-core hya-net; do
+            lic="$(echo "$deps" | awk -F'|' -v c="$c" '{ split($1, n, " ") } n[1]==c { print $2; exit }')"
+            if [ -n "$lic" ] && [ "$lic" != "MIT OR Apache-2.0" ]; then
+              echo "::error::$c licence changed to '$lic' (must stay MIT OR Apache-2.0)"
+              status=1
+            fi
+          done
+          [ $status -eq 0 ] && echo "OK: hydra-jni links only permissive crates."
+          exit $status
 
       - name: Build libhydrang.so (arm64-v8a, armeabi-v7a, x86_64)
         run: scripts/build-android-jni.sh
@@ -90,10 +107,31 @@ jobs:
       - name: Build debug APK
         run: gradle -p android :app:assembleDebug --stacktrace
 
+      # One universal APK (all ABIs HydraNG ships), as Giddy decided 2026-12-29.
+      - name: Report APK size and ABIs
+        id: apk
+        run: |
+          set -euo pipefail
+          apk="$(ls android/app/build/outputs/apk/debug/*.apk | head -n1)"
+          version="$(grep -oP 'versionName = "\K[^"]+' android/app/build.gradle.kts)"
+          out="android/app/build/outputs/apk/debug/HydraNG-${version}-universal-debug.apk"
+          mv "$apk" "$out"
+          bytes="$(stat -c %s "$out")"
+          echo "APK: $out ($bytes bytes, $(du -h "$out" | cut -f1))"
+          echo "ABIs: $(unzip -l "$out" | awk '{print $4}' | grep -oP '^lib/\K[^/]+' | sort -u | tr '\n' ' ')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          {
+            echo "### HydraNG $version universal debug APK"
+            echo ""
+            echo "- size: $bytes bytes ($(du -h "$out" | cut -f1))"
+            echo "- ABIs: $(unzip -l "$out" | awk '{print $4}' | grep -oP '^lib/\K[^/]+' | sort -u | tr '\n' ' ')"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: HydraNG-debug-apk
+          name: HydraNG-${{ steps.apk.outputs.version }}-universal-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+          compression-level: 0
           retention-days: 30

@@ -9,6 +9,8 @@
 | `hya-plugin-cli` | `MIT OR Apache-2.0` | Standalone authoring tools and bundled SDK sources. |
 | `hya-net` | `MIT OR Apache-2.0` | Transport, same reasoning. |
 | `hya-ffi` (`libhydra`) | `MIT OR Apache-2.0` | The embeddable C ABI. Its entire purpose is being linked into somebody else's application. |
+| `hydra-jni` (`libhydrang.so`) | `MIT OR Apache-2.0` | HydraNG's JNI bridge over `hya-ffi`. Stays permissive so the engine half of the Android app never picks up copyleft. |
+| HydraNG Android app (`android/`) | `GPL-3.0-or-later` | Bundles GPL components (youtubedl-android, an ffmpeg build with GPL parts, mutagen). See "HydraNG (Android)" below. |
 
 Files: `LICENSE` (GPL-3.0 text, verbatim), `LICENSE-MIT`, `LICENSE-APACHE`,
 `THIRD-PARTY-NOTICES.md`.
@@ -48,6 +50,38 @@ scheduling algorithms into a proprietary product without contributing anything
 back. Only the assembled tool is protected. If that trade is unacceptable, the
 change is `license = "GPL-3.0-or-later"` in the two library manifests — but it
 should be a deliberate decision, not a drift.
+
+## HydraNG (Android)
+
+Decided by the fork's owner on 2026-12-28, for the 0.5.0 "Instinct 0.4.18
+merge": **the HydraNG Android app (everything under `android/`) is distributed
+under GPL-3.0-or-later.** The APK bundles youtubedl-android (GPL-3.0), which
+carries CPython, yt-dlp, QuickJS, mutagen (GPL-2.0-or-later) and an FFmpeg
+build with GPL components enabled, so the combined application cannot be
+offered under MIT/Apache. GPL-3.0 is also what Apache-2.0 components (AndroidX,
+OpenSSL inside libtorrent4j) need to coexist with GPL code.
+
+What does **not** change:
+
+* `hya-ffi`, `hya-core`, `hya-net`, `hya-stream` and `hydra-jni` stay
+  `MIT OR Apache-2.0`. `libhydrang.so` links only those crates and their
+  permissive dependencies, so the engine can still be taken out of HydraNG and
+  embedded in a non-GPL app.
+* `hydra-jni` must never depend on `hya-cli`, `hya-gui`, `hya-host` or
+  `hya-updater`. The Android CI job runs `cargo tree -p hydra-jni` and fails
+  if any of them (or any other crate whose licence is GPL-only) appears.
+* No code from those GPL Hydra crates is copied into the app; the desktop app
+  is a behavioural reference only. (Copying would be licence-compatible now,
+  but keeping the app's code independently written keeps the option of
+  relicensing the app's own files later.)
+
+The app's source files are GPL-3.0-or-later as part of the combined work;
+the full text is [LICENSE](LICENSE). Bundled components and their terms are
+listed in [android/THIRD-PARTY-NOTICES.md](android/THIRD-PARTY-NOTICES.md)
+and in the app under About HydraNG > Third-party notices. Distributing the APK
+means offering the corresponding source: this repository at the commit the APK
+was built from, plus the upstream sources of the bundled GPL components at the
+versions listed.
 
 ## Version 3, not version 2
 

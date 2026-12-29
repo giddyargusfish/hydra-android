@@ -2,7 +2,10 @@
 
 HydraNG is the Android app for the Hydra download engine: Kotlin + Jetpack
 Compose on top of `libhydrang.so` (`crates/hydra-jni`), which links only the
-permissive engine crates (`hya-ffi`, `hya-core`, `hya-net`). The desktop GUI
+permissive engine crates (`hya-ffi`, `hya-core`, `hya-net`). Since 0.5.0 the
+app as a whole is **GPL-3.0-or-later** (it bundles youtubedl-android, an ffmpeg
+build with GPL parts, and libtorrent4j); `hydra-jni` and the engine crates stay
+MIT OR Apache-2.0 (see LICENSING.md). The desktop GUI
 (`crates/hydra-gui`) is GPL-3.0 and is used **only as a behavioural
 reference**: no code is copied from it, from `hya-cli`, `hya-host` or
 `hya-updater`. Facts such as category names, file-type lists, palette colours
@@ -12,7 +15,8 @@ and queue/scheduler fields were re-typed as data.
 |---|---|
 | M0 spike: one download through libhydra, CI debug APK | merged (#1, #2) |
 | M1 manager: list, robust pause/resume, FGS, network handover | merged (#3) |
-| M2 desktop parity (this section) | in review |
+| M2 desktop parity (this section) | merged (#4) |
+| 0.5.0 Instinct 0.4.18 merge: video, torrents, menus, settings | draft (#5) |
 
 Legend: `[x]` verified on a device · `[~]` implemented, builds in CI, **not
 yet tested on a device** · `[ ]` not done, with the reason or plan.
@@ -252,3 +256,63 @@ are written fresh in `android/tools/i18n/core.py` (generated into
   menus, theme names (85 of 339 strings). The rest (mostly Options and
   Properties explanations) falls back to English. Plan: extend `core.py`;
   native-speaker review welcome, the translations are machine-quality.
+
+## Instinct 0.4.18 merge (0.5.0, draft PR #5)
+
+Rebuilds, in our own code, the features of the HydraNG 0.4.18 APK built by
+"Instinct AI" (APK only, no source). The APK and a screen recording of its
+menus were the reference; the gallery plugin is not wanted and aria2 was left
+out (yt-dlp downloads fragments itself, hydra handles plain files).
+
+### Build and packaging
+- [~] youtubedl-android 0.18.1 (`library`, `ffmpeg`): CPython, yt-dlp, QuickJS, ffmpeg/ffprobe
+- [~] libtorrent4j 2.1.0-39 + native jars for arm64-v8a, armeabi-v7a, x86_64
+- [~] `useLegacyPackaging = true`: youtubedl-android unpacks `lib*.zip.so` from the native-library folder, so libraries must be extracted on install (AGP: the flag replaces the `extractNativeLibs` manifest attribute; developer.android.com, AGP 4.2.0 notes)
+- [~] versionName 0.5.0, versionCode 28
+- [~] One universal APK (no ABI splits), ABIs arm64-v8a, armeabi-v7a, x86_64; 32-bit x86 left out because libhydrang is not built for it
+- [~] CI artifact `HydraNG-<version>-universal-debug-apk`, size and ABIs in the job summary
+
+### Adding downloads
+- [~] Add dialog link type: Auto / File / YouTube / Torrent (Auto: magnet or .torrent link → Torrent; known video site → YouTube; else File)
+- [~] Paste, Open .torrent, Import List (HydraNG list JSON, or a text list → batch dialog)
+- [~] Video format picker (yt-dlp format list: resolution, codec, size), quality/container/audio format, subtitles, playlist
+- [~] Share/open intents for `magnet:` links, `.torrent` files (VIEW content/file `application/x-bittorrent`, SEND)
+
+### Video (yt-dlp)
+- [~] yt-dlp jobs in the same list, queues, scheduler, network rules; pause = stop process, resume continues `.part` files
+- [~] ffmpeg merge, subtitles (embed or .srt), thumbnail, metadata, SponsorBlock
+- [~] Settings > YouTube: defaults, fragments, subtitle languages, post-processing, update channel (stable/nightly/master), auto-update, update/reinstall now
+- [~] yt-dlp self-update verified against yt-dlp's release signing key (`assets/ytdlp/public.key`)
+
+### Torrents (libtorrent4j)
+- [~] Magnets, http(s) .torrent links, .torrent files
+- [~] File selection (Properties > Files in this torrent), copy magnet link, re-check files
+- [~] DHT, LSD, UPnP/NAT-PMP, encryption (prefer/require/disable), listening port
+- [~] Global peer limit, peers per torrent, download/upload limits, per-torrent download limit, sequential download
+- [~] Seeding after download, stop at ratio and/or time; local copy removed when seeding ends and files are saved
+- [~] Resume data saved on pause, every minute when needed, and on process snapshot
+- [~] Create .torrent (file, trackers, web seeds, comment, private) and save it
+- [ ] Seeding only runs while HydraNG's process/service is alive (by design; no background seeding service)
+
+### Main menu (as in the 0.4.18 recording)
+- [~] Hamburger opens: Add Download, Create .torrent, then collapsible Tasks / Folder / Downloads / View / Help, then Options and About HydraNG
+- [~] Folder: Find, Remove, Create .torrent, Export Settings, Import Settings
+- [~] Downloads: Download Now, Stop Download, Redownload As A Copy, Pause All, Stop All, Delete Completed, Scheduler, Start Queue, Stop Queue, Speed Limiter, Speed Limit Profiles
+- [~] View: Hide Categories, Hide Toolbar Text, Customize Toolbar, Columns, Arrange Files, Theme, Scale
+- [~] Help: Hydra Home Page, Contribute On GitHub, Permissions, Logs, Report An Issue
+- [~] Items that do not apply (no selection, nothing running, no finished files) are greyed out
+- [~] "N downloading, N queued" status bar with total rate
+
+### Settings and appearance
+- [~] Options hub: General, Torrents, YouTube, Appearance, About
+- [~] Palettes Hydra/Ocean/Forest/Plum/Sunset, Dynamic Color (Android 12+), UI scale 85–130 %
+- [~] Customize toolbar (show/hide, order, text) and columns (show/hide, order)
+- [~] Adaptive connections: at most 4 per file on metered networks, the full number on unmetered (live ramp-up needs an engine API hya-ffi does not have yet)
+- [~] Download window (only between set hours)
+- [~] Battery-optimisation prompt once, via `ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS` (no `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` permission: Play allows direct exemption requests only for listed use cases; developer.android.com "Optimize for Doze and App Standby")
+- [~] Browser-extension receiver: WebSocket on 127.0.0.1:6799 (fallback 16799), extension origins only, opt-in; each link asks approve/decline in a notification (no native host on Android, so no token)
+
+### Translations and licence
+- [~] Strings merged from 0.4.18's `assets/android-locales` (29 locales; exact and case-insensitive matches): about 114 of 463 UI strings now translated per locale, the rest fall back to English
+- [~] App relicensed to GPL-3.0-or-later; hydra-jni and engine crates stay MIT OR Apache-2.0; CI licence guard checks hydra-jni's graph for GPL crates and licence changes
+- [~] Third-party notices: in-app (About > Third-party notices) and `android/THIRD-PARTY-NOTICES.md`

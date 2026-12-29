@@ -83,6 +83,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -120,6 +122,12 @@ sealed class Screen {
     object Scheduler : Screen()
     object Logs : Screen()
     object About : Screen()
+    object YouTube : Screen()
+    object Notices : Screen()
+    object Torrents : Screen()
+    object Settings : Screen()
+    object Appearance : Screen()
+    object Permissions : Screen()
 }
 
 enum class Group { ALL, UNFINISHED, FINISHED, QUEUE }
@@ -138,7 +146,7 @@ data class Filter(val group: Group = Group.ALL, val category: String? = null, va
 }
 
 /** Requests from outside the composition (share intent, clipboard, notification). */
-data class Incoming(val url: String? = null, val batch: String? = null)
+data class Incoming(val url: String? = null, val batch: String? = null, val torrent: android.net.Uri? = null)
 
 @Composable
 fun HydraAppUi(manager: DownloadManager, incoming: MutableState<Incoming?>, onFirstDownload: () -> Unit) {
@@ -147,10 +155,16 @@ fun HydraAppUi(manager: DownloadManager, incoming: MutableState<Incoming?>, onFi
     when (val s = screen) {
         Screen.Main -> MainScreen(manager, incoming, onFirstDownload) { screen = it }
         is Screen.Properties -> PropertiesScreen(manager, s.id) { screen = Screen.Main }
-        Screen.Options -> OptionsScreen(manager, onOpen = { screen = it }) { screen = Screen.Main }
+        Screen.Options -> OptionsScreen(manager, onOpen = { screen = it }) { screen = Screen.Settings }
         Screen.Scheduler -> SchedulerScreen(manager) { screen = Screen.Main }
         Screen.Logs -> LogScreen { screen = Screen.Main }
-        Screen.About -> AboutScreen(manager) { screen = Screen.Main }
+        Screen.About -> AboutScreen(manager, onNotices = { screen = Screen.Notices }) { screen = Screen.Main }
+        Screen.YouTube -> YouTubeSettingsScreen(manager) { screen = Screen.Settings }
+        Screen.Notices -> NoticesScreen { screen = Screen.About }
+        Screen.Torrents -> TorrentSettingsScreen(manager) { screen = Screen.Settings }
+        Screen.Settings -> SettingsHubScreen(onOpen = { screen = it }) { screen = Screen.Main }
+        Screen.Appearance -> AppearanceSettingsScreen(manager, onOpen = { screen = it }) { screen = Screen.Settings }
+        Screen.Permissions -> OptionsScreen(manager, onOpen = { screen = it }, initialTab = "Permissions") { screen = Screen.Main }
     }
 }
 
@@ -161,6 +175,12 @@ private sealed class Dialog {
     data class Delete(val ids: List<Long>) : Dialog()
     data class MoveToQueue(val ids: List<Long>) : Dialog()
     object Speed : Dialog()
+    object CreateTorrent : Dialog()
+    object Profiles : Dialog()
+    object Battery : Dialog()
+    object CustomizeToolbar : Dialog()
+    object Columns : Dialog()
+    data class PickQueue(val start: Boolean) : Dialog()
     data class Message(val title: String, val text: String, val url: String? = null) : Dialog()
 }
 
@@ -208,6 +228,24 @@ private fun MainScreen(
     val pending = incoming.value
     LaunchedEffect(pending) {
         if (pending != null) {
+            if (pending.torrent != null) {
+                val uri = pending.torrent
+                scope.launch {
+                    val r = withContext(Dispatchers.IO) {
+                        val local = java.io.File(context.cacheDir, "open-${System.currentTimeMillis()}.torrent")
+                        runCatching {
+                            context.contentResolver.openInputStream(uri)!!.use { i -> local.outputStream().use { i.copyTo(it) } }
+                            manager.addTorrentFile(local, settings.startImmediately, null, null)
+                        }.getOrElse { io.github.giddyargusfish.hydrang.AddResult.Failed(it.message ?: "Could not open the file") }
+                            .also { local.delete() }
+                    }
+                    when (r) {
+                        is io.github.giddyargusfish.hydrang.AddResult.Added -> { onFirstDownload(); snackbar.showSnackbar(context.tr("Torrent added")) }
+                        is io.github.giddyargusfish.hydrang.AddResult.Failed -> snackbar.showSnackbar(r.message)
+                        else -> Unit
+                    }
+                }
+            }
             dialog = when {
                 pending.batch != null -> Dialog.Batch(pending.batch)
                 pending.url != null -> Dialog.Add(pending.url)
@@ -215,6 +253,11 @@ private fun MainScreen(
             }
             incoming.value = null
         }
+    }
+    // Ask once, when the first download runs, to let HydraNG keep downloading with the screen off.
+    val anyWanted = items.any { it.wanted }
+    LaunchedEffect(anyWanted, settings.batteryAsked) {
+        if (anyWanted && !settings.batteryAsked && dialog == null && !manager.isIgnoringBatteryOptimizations()) dialog = Dialog.Battery
     }
     LaunchedEffect(error) {
         val e = error ?: return@LaunchedEffect
@@ -259,8 +302,69 @@ private fun MainScreen(
         }
     }
 
+    // Folder > Export / Import Settings.
+    val exportSettings = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) scope.launch(Dispatchers.IO) {
+            runCatching { context.contentResolver.openOutputStream(uri)!!.use { it.write(manager.exportSettings().toByteArray()) } }
+                .onSuccess { manager.reportError(context.tr("Settings exported")) }
+                .onFailure { manager.reportError(it.message ?: "Export failed") }
+        }
+    }
+    val importSettings = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch(Dispatchers.IO) {
+            val text = runCatching { context.contentResolver.openInputStream(uri)!!.use { it.readBytes().decodeToString() } }.getOrNull()
+            val err = if (text == null) "Could not read the file" else manager.importSettings(text)
+            manager.reportError(err ?: context.tr("Settings imported"))
+        }
+    }
+    var menuOpen by remember { mutableStateOf(false) }
+    val canResume = selItems.filter { !it.isFinished && !it.wanted }
+    val canStop = selItems.filter { it.wanted || it.state.isActive }
+    val menuActions = MenuActions(
+        addDownload = { dialog = Dialog.Add(clipboardUrl(context) ?: "") },
+        createTorrent = { dialog = Dialog.CreateTorrent },
+        addBatch = { dialog = Dialog.Batch("") },
+        addBatchClipboard = { dialog = Dialog.Batch(clipboardText(context)) },
+        addBatchFile = { importBatch.launch(arrayOf("text/*")) },
+        addMetalink = { importMetalink.launch(arrayOf("*/*")) },
+        exportUrls = if (items.isNotEmpty()) ({ exportUrls.launch("hydrang-urls.txt") }) else null,
+        exit = {
+            manager.stopAll()
+            io.github.giddyargusfish.hydrang.DownloadService.stop(context)
+            (context as? android.app.Activity)?.finishAndRemoveTask()
+        },
+        find = { searching = true },
+        remove = if (selItems.isNotEmpty()) ({ dialog = Dialog.Delete(selItems.map { it.id }) }) else null,
+        exportSettings = { exportSettings.launch("hydrang-settings.json") },
+        importSettings = { importSettings.launch(arrayOf("application/json", "text/*", "*/*")) },
+        downloadNow = if (canResume.isNotEmpty()) ({ manager.resume(canResume.map { it.id }) }) else null,
+        stopDownload = if (canStop.isNotEmpty()) ({ manager.pause(canStop.map { it.id }) }) else null,
+        redownloadCopy = if (selItems.size == 1 && selItems[0].kind != io.github.giddyargusfish.hydrang.JobKind.TORRENT) ({ manager.redownloadAsCopy(selItems[0].id) }) else null,
+        pauseAll = if (items.any { it.wanted }) ({ manager.pauseAll() }) else null,
+        stopAll = if (items.any { it.wanted } || queues.any { it.running }) ({ manager.stopAll() }) else null,
+        deleteCompleted = if (items.any { it.isFinished }) ({
+            val n = manager.deleteCompleted()
+            scope.launch { snackbar.showSnackbar(context.tr("Removed finished downloads") + ": $n") }
+        }) else null,
+        scheduler = { navigate(Screen.Scheduler) },
+        startQueue = if (queues.any { !it.running }) ({ dialog = Dialog.PickQueue(start = true) }) else null,
+        stopQueue = if (queues.any { it.running }) ({ dialog = Dialog.PickQueue(start = false) }) else null,
+        speedLimiter = { dialog = Dialog.Speed },
+        speedProfiles = { dialog = Dialog.Profiles },
+        customizeToolbar = { dialog = Dialog.CustomizeToolbar },
+        columns = { dialog = Dialog.Columns },
+        homePage = { openUrl(context, "https://github.com/ja7ad/hydra") },
+        contribute = { openUrl(context, "https://github.com/${Updates.REPO}") },
+        permissions = { navigate(Screen.Permissions) },
+        logs = { navigate(Screen.Logs) },
+        reportIssue = { openUrl(context, "https://github.com/${Updates.REPO}/issues") },
+        options = { navigate(Screen.Settings) },
+        about = { navigate(Screen.About) },
+    )
+
     ModalNavigationDrawer(
         drawerState = drawer,
+        gesturesEnabled = settings.showCategoriesButton || drawer.isOpen,
         drawerContent = {
             ModalDrawerSheet(drawerContainerColor = LocalHydra.current.surface, modifier = Modifier.widthIn(max = 320.dp)) {
                 CategoryTree(items, queues, settings, filter) {
@@ -274,12 +378,16 @@ private fun MainScreen(
         Scaffold(
             containerColor = LocalHydra.current.chrome,
             snackbarHost = { SnackbarHost(snackbar) },
+            bottomBar = { StatusBar(items) },
             topBar = {
                 Column(Modifier.background(LocalHydra.current.chrome)) {
                     TopAppBar(
                         colors = TopAppBarDefaults.topAppBarColors(containerColor = LocalHydra.current.chrome),
                         navigationIcon = {
-                            IconButton(onClick = { scope.launch { drawer.open() } }) { Icon(Icons.Filled.Menu, tr("Categories")) }
+                            Box {
+                                IconButton(onClick = { menuOpen = true }) { Icon(Icons.Filled.Menu, tr("Menu")) }
+                                MainMenu(menuOpen, { menuOpen = false }, settings, menuActions) { manager.updateSettings(it) }
+                            }
                         },
                         title = {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -296,25 +404,11 @@ private fun MainScreen(
                                 Text("${selected.size}", style = MaterialTheme.typography.labelLarge)
                                 IconButton(onClick = { selected = emptySet() }) { Icon(Icons.Filled.Close, tr("Clear selection")) }
                             }
-                            IconButton(onClick = { searching = !searching; if (!searching) query = "" }) { Icon(Icons.Filled.Search, tr("Find")) }
-                            MainMenu(
-                                manager, settings, queues,
-                                onAdd = { dialog = Dialog.Add(clipboardUrl(context) ?: "") },
-                                onBatch = { dialog = Dialog.Batch("") },
-                                onBatchClipboard = { dialog = Dialog.Batch(clipboardText(context)) },
-                                onBatchFile = { importBatch.launch(arrayOf("text/*")) },
-                                onMetalink = { importMetalink.launch(arrayOf("*/*")) },
-                                onExportUrls = { exportUrls.launch("hydrang-urls.txt") },
-                                onSelectAll = { selected = visible.map { it.id }.toSet() },
-                                onSpeed = { dialog = Dialog.Speed },
-                                onCheckUpdates = {
-                                    scope.launch {
-                                        val r = withContext(Dispatchers.IO) { Updates.check(BuildConfig.VERSION_NAME) }
-                                        dialog = Dialog.Message(context.tr("Check for updates"), r.message, r.url.takeIf { r.newer })
-                                    }
-                                },
-                                navigate = navigate,
-                            )
+                            if (searching) IconButton(onClick = { searching = false; query = "" }) { Icon(Icons.Filled.SearchOff, tr("Close search")) }
+                            if (settings.showCategoriesButton) {
+                                IconButton(onClick = { scope.launch { drawer.open() } }) { Icon(Icons.Filled.FolderOpen, tr("Categories")) }
+                            }
+                            IconButton(onClick = { dialog = Dialog.Add(clipboardUrl(context) ?: "") }) { Icon(Icons.Filled.Add, tr("Add Download"), tint = ToolTint.add) }
                         },
                     )
                     Toolbar(
@@ -382,7 +476,19 @@ private fun MainScreen(
 
     when (val d = dialog) {
         null -> Unit
-        is Dialog.Add -> AddUrlDialog(manager, d.url, filter, onDismiss = { dialog = null }, onAdded = { onFirstDownload() })
+        is Dialog.Add -> AddUrlDialog(
+            manager, d.url, filter, onDismiss = { dialog = null }, onAdded = { onFirstDownload() },
+            onImportList = { text ->
+                if (text.trimStart().startsWith("{")) {
+                    scope.launch {
+                        val msg = withContext(Dispatchers.IO) { manager.importList(text) }
+                        snackbar.showSnackbar(msg)
+                    }
+                } else {
+                    dialog = Dialog.Batch(text)
+                }
+            },
+        )
         is Dialog.Batch -> BatchDialog(manager, d.text, filter, onDismiss = { dialog = null }, onAdded = { onFirstDownload() })
         is Dialog.Delete -> DeleteDialog(items.filter { it.id in d.ids }, onDismiss = { dialog = null }) { withFiles ->
             manager.remove(d.ids, withFiles)
@@ -394,11 +500,54 @@ private fun MainScreen(
             dialog = null
         }
         Dialog.Speed -> SpeedLimitDialog(manager, settings) { dialog = null }
+        Dialog.CreateTorrent -> CreateTorrentDialog(manager) { dialog = null }
+        Dialog.Profiles -> SpeedProfilesDialog(manager, settings) { dialog = null }
+        Dialog.Battery -> androidx.compose.material3.AlertDialog(
+            onDismissRequest = { manager.updateSettings(settings.copy(batteryAsked = true)); dialog = null },
+            title = { Text(tr("Keep downloading with the screen off?")) },
+            text = { Text(tr("Battery optimisation can pause long downloads and seeding when the phone sleeps. You can turn it off for HydraNG in the system settings: find HydraNG and choose \"Don't optimise\" or \"Unrestricted\".")) },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    manager.updateSettings(settings.copy(batteryAsked = true))
+                    dialog = null
+                    runCatching {
+                        context.startActivity(android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }
+                }) { Text(tr("Open settings")) }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { manager.updateSettings(settings.copy(batteryAsked = true)); dialog = null }) { Text(tr("Not now")) }
+            },
+        )
+        Dialog.CustomizeToolbar -> CustomizeToolbarDialog(settings, { manager.updateSettings(it) }) { dialog = null }
+        Dialog.Columns -> ColumnsDialog(settings, { manager.updateSettings(it) }) { dialog = null }
+        is Dialog.PickQueue -> PickQueueDialog(queues.filter { if (d.start) !it.running else it.running }, d.start, onDismiss = { dialog = null }) { q ->
+            if (d.start) manager.startQueue(q) else manager.stopQueue(q)
+            dialog = null
+        }
         is Dialog.Message -> MessageDialog(d.title, d.text, d.url) { dialog = null }
     }
 }
 
 private var selectingMany = false
+
+/** Bottom status line: "N downloading, N queued" and the total rate. */
+@Composable
+private fun StatusBar(items: List<DownloadItem>) {
+    val downloading = items.count { it.state == JobState.DOWNLOADING || it.state == JobState.RESOLVING || it.state == JobState.VERIFYING }
+    val queued = items.count { (it.wanted && !it.state.isActive && !it.isFinished) || it.state == JobState.QUEUED || (it.queue != null && !it.isFinished && !it.wanted) }
+    val rate = items.sumOf { if (it.state == JobState.DOWNLOADING) it.bytesPerSecond else 0L }
+    Column(Modifier.background(LocalHydra.current.chrome).navigationBarsPadding()) {
+        Hairline()
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "$downloading " + tr("downloading") + ", $queued " + tr("queued"),
+                style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f),
+            )
+            Text(if (rate > 0) formatBytes(rate) + "/s" else "–", style = MaterialTheme.typography.labelSmall)
+        }
+    }
+}
 
 @Composable
 private fun filterLabel(f: Filter): String {
@@ -412,6 +561,13 @@ private fun filterLabel(f: Filter): String {
 }
 
 // ---- toolbar ---------------------------------------------------------------
+
+/** Toolbar buttons (id, label), in their default order. */
+val TOOLBAR_TOOLS = listOf(
+    "add" to "Add URL", "resume" to "Resume", "stop" to "Stop", "stopall" to "Stop All", "delete" to "Delete",
+    "deletecompleted" to "Delete Completed", "options" to "Options", "scheduler" to "Scheduler",
+    "startqueue" to "Start Queue", "stopqueue" to "Stop Queue", "speed" to "Speed Limit",
+)
 
 private data class Tool(val id: String, val label: String, val icon: ImageVector, val tint: Color, val enabled: Boolean, val onClick: () -> Unit)
 
@@ -442,12 +598,13 @@ private fun Toolbar(
             val n = manager.deleteCompleted()
             onMessage(context.tr("Removed finished downloads") + ": $n")
         },
-        Tool("options", "Options", Icons.Filled.Settings, ToolTint.options, true) { navigate(Screen.Options) },
+        Tool("options", "Options", Icons.Filled.Settings, ToolTint.options, true) { navigate(Screen.Settings) },
         Tool("scheduler", "Scheduler", Icons.Filled.AlarmOn, ToolTint.scheduler, true) { navigate(Screen.Scheduler) },
         Tool("startqueue", "Start Queue", Icons.AutoMirrored.Filled.PlaylistPlay, ToolTint.startQueue, queues.any { !it.running }) { queueMenu = "start" },
         Tool("stopqueue", "Stop Queue", Icons.Filled.PlaylistRemove, ToolTint.stopQueue, queues.any { it.running }) { queueMenu = "stop" },
         Tool("speed", "Speed Limit", Icons.Filled.Speed, if (settings.speedLimitOn) ToolTint.speed else ToolTint.stop, true, onSpeed),
     ).filter { it.id !in settings.hiddenTools }
+        .sortedBy { t -> settings.toolOrder.indexOf(t.id).let { if (it < 0) 1000 + TOOLBAR_TOOLS.indexOfFirst { p -> p.first == t.id } else it } }
 
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp)) {
         tools.forEach { t ->
@@ -471,120 +628,6 @@ private fun Toolbar(
                             })
                         }
                     }
-                }
-            }
-        }
-    }
-}
-
-// ---- the overflow menu: desktop Tasks / Downloads / View / Help --------------
-
-@Composable
-private fun MainMenu(
-    manager: DownloadManager,
-    settings: AppSettings,
-    queues: List<QueueDef>,
-    onAdd: () -> Unit,
-    onBatch: () -> Unit,
-    onBatchClipboard: () -> Unit,
-    onBatchFile: () -> Unit,
-    onMetalink: () -> Unit,
-    onExportUrls: () -> Unit,
-    onSelectAll: () -> Unit,
-    onSpeed: () -> Unit,
-    onCheckUpdates: () -> Unit,
-    navigate: (Screen) -> Unit,
-) {
-    val context = LocalContext.current
-    var page by remember { mutableStateOf<String?>(null) }
-    Box {
-        IconButton(onClick = { page = "root" }) { Icon(Icons.Filled.MoreVert, tr("Menu")) }
-        DropdownMenu(expanded = page != null, onDismissRequest = { page = null }) {
-            fun item(label: String, action: () -> Unit): @Composable () -> Unit = {
-                DropdownMenuItem(text = { Text(tr(label)) }, onClick = { page = null; action() })
-            }
-            @Composable
-            fun sub(label: String, key: String) {
-                DropdownMenuItem(text = { Text(tr(label)) }, trailingIcon = { Icon(Icons.Filled.ChevronRight, null) }, onClick = { page = key })
-            }
-            when (page) {
-                "root" -> {
-                    sub("Tasks", "tasks"); sub("Downloads", "downloads"); sub("View", "view"); sub("Help", "help")
-                }
-                "tasks" -> {
-                    item("Add new download", onAdd)()
-                    item("Add batch download", onBatch)()
-                    item("Add batch download from clipboard", onBatchClipboard)()
-                    item("Add batch download from text file", onBatchFile)()
-                    item("Add downloads from a Metalink file", onMetalink)()
-                    item("Export download URLs", onExportUrls)()
-                    item("Import and export", { navigate(Screen.Options) })()
-                    item("Exit", {
-                        manager.stopAll()
-                        io.github.giddyargusfish.hydrang.DownloadService.stop(context)
-                        (context as? android.app.Activity)?.finishAndRemoveTask()
-                    })()
-                }
-                "downloads" -> {
-                    item("Select all", onSelectAll)()
-                    item("Pause All", { manager.pauseAll() })()
-                    item("Stop All", { manager.stopAll() })()
-                    item("Delete All Completed", { manager.deleteCompleted() })()
-                    item("Scheduler", { navigate(Screen.Scheduler) })()
-                    queues.forEach { q ->
-                        DropdownMenuItem(
-                            text = { Text(tr(if (q.running) "Stop queue" else "Start queue") + ": " + tr(q.name)) },
-                            onClick = { page = null; if (q.running) manager.stopQueue(q.name) else manager.startQueue(q.name) },
-                        )
-                    }
-                    item("Speed Limiter", onSpeed)()
-                }
-                "view" -> {
-                    sub("Theme", "theme"); sub("Arrange Files", "arrange"); sub("Layout", "layout")
-                    DropdownMenuItem(
-                        text = { Text(tr("Toolbar text")) },
-                        leadingIcon = { if (settings.toolbarLabels) Icon(Icons.Filled.CheckBox, null) },
-                        onClick = { page = null; manager.updateSettings(settings.copy(toolbarLabels = !settings.toolbarLabels)) },
-                    )
-                    item("Language", { openLanguageSettings(context) })()
-                    item("Logs", { navigate(Screen.Logs) })()
-                }
-                "theme" -> ThemeMode.entries.forEach { m ->
-                    DropdownMenuItem(
-                        text = { Text(tr(m.label)) },
-                        leadingIcon = { if (settings.theme == m) Icon(Icons.Filled.CheckBox, null) },
-                        onClick = { page = null; manager.updateSettings(settings.copy(theme = m)) },
-                    )
-                }
-                "layout" -> LayoutMode.entries.forEach { m ->
-                    DropdownMenuItem(
-                        text = { Text(tr(m.label)) },
-                        leadingIcon = { if (settings.layout == m) Icon(Icons.Filled.CheckBox, null) },
-                        onClick = { page = null; manager.updateSettings(settings.copy(layout = m)) },
-                    )
-                }
-                "arrange" -> {
-                    listOf(
-                        Triple("By order of addition", SortKey.ADDED, false),
-                        Triple("A-Z", SortKey.NAME, true),
-                        Triple("Z-A", SortKey.NAME, false),
-                        Triple("Size", SortKey.SIZE, false),
-                        Triple("Status", SortKey.STATUS, true),
-                        Triple("Queue", SortKey.QUEUE, true),
-                    ).forEach { (label, key, asc) ->
-                        DropdownMenuItem(
-                            text = { Text(tr(label)) },
-                            leadingIcon = { if (settings.sortKey == key && settings.sortAscending == asc) Icon(Icons.Filled.CheckBox, null) },
-                            onClick = { page = null; manager.updateSettings(settings.copy(sortKey = key, sortAscending = asc)) },
-                        )
-                    }
-                }
-                "help" -> {
-                    item("About HydraNG", { navigate(Screen.About) })()
-                    item("Check for updates", onCheckUpdates)()
-                    item("Hydra Home Page", { openUrl(context, "https://github.com/ja7ad/hydra") })()
-                    item("Report an Issue", { openUrl(context, "https://github.com/${Updates.REPO}/issues") })()
-                    item("Contribute on GitHub", { openUrl(context, "https://github.com/${Updates.REPO}") })()
                 }
             }
         }
@@ -793,6 +836,8 @@ private fun DownloadTable(
         Col.TIME_LEFT -> SortKey.TIME_LEFT
         Col.RATE -> SortKey.RATE
         Col.LAST_TRY -> SortKey.LAST_TRY
+        Col.DOWNLOADED -> SortKey.SIZE
+        Col.TYPE -> SortKey.NAME
         Col.DESCRIPTION -> SortKey.NAME
     }
     Column(Modifier.fillMaxSize()) {
@@ -838,6 +883,8 @@ private fun DownloadTable(
                                 Col.TIME_LEFT -> Text(etaText(item), style = MaterialTheme.typography.bodyMedium, maxLines = 1)
                                 Col.RATE -> Text(rateText(item), style = MaterialTheme.typography.bodyMedium, maxLines = 1)
                                 Col.LAST_TRY -> Text(lastTryText(item), style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                                Col.DOWNLOADED -> Text(if (item.downloaded > 0) formatBytes(item.downloaded) else "", style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+                                Col.TYPE -> Text(tr(item.kind.label), style = MaterialTheme.typography.bodyMedium, maxLines = 1)
                                 Col.DESCRIPTION -> Text(item.meta.description, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
@@ -856,8 +903,11 @@ fun clipboardText(context: android.content.Context): String {
     return runCatching { cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString() }.getOrNull() ?: ""
 }
 
-fun clipboardUrl(context: android.content.Context): String? =
-    io.github.giddyargusfish.hydrang.Batch.extractUrls(clipboardText(context)).firstOrNull()
+fun clipboardUrl(context: android.content.Context): String? {
+    val text = clipboardText(context)
+    return io.github.giddyargusfish.hydrang.Batch.extractUrls(text).firstOrNull()
+        ?: Regex("magnet:\\?[^\\s\"'<>]+", RegexOption.IGNORE_CASE).find(text)?.value
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

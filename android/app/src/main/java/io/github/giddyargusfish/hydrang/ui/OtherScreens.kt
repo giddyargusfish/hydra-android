@@ -231,7 +231,7 @@ fun LogScreen(onBack: () -> Unit) {
 
 /** Desktop Help > About, plus the licences and notices. */
 @Composable
-fun AboutScreen(manager: DownloadManager, onBack: () -> Unit) {
+fun AboutScreen(manager: DownloadManager, onNotices: () -> Unit = {}, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var update by remember { mutableStateOf<String?>(null) }
@@ -249,26 +249,13 @@ fun AboutScreen(manager: DownloadManager, onBack: () -> Unit) {
                 }) { Text(tr("Check for updates")) }
                 OutlinedButton(onClick = { openUrl(context, "https://github.com/${Updates.REPO}") }) { Text("GitHub") }
             }
+            OutlinedButton(onClick = onNotices) { Text(tr("Third-party notices")) }
             update?.let { Text(it) }
-            Column(Modifier.fillMaxWidth()) {
-                SectionHeader("Licences and notices")
-                NOTICES.forEach { (name, text) ->
-                    Text(name, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 10.dp))
-                    Text(text, style = MaterialTheme.typography.bodySmall)
-                }
-            }
+            Text(
+                tr("HydraNG is free software under the GNU GPL v3 or later. It bundles yt-dlp, Python, ffmpeg and libtorrent; see Third-party notices."),
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(top = 12.dp),
+            )
         }
     }
 }
-
-private val NOTICES = listOf(
-    "HydraNG" to "The HydraNG Android app and its JNI bridge (crates/hydra-jni) link only permissively licensed code. " +
-        "Source: https://github.com/giddyargusfish/hydra-android",
-    "libhydra (hya-ffi, hya-core, hya-net)" to "Copyright (c) Javad Rajabzadeh and contributors. Licensed under the MIT License or the Apache License 2.0, at your option.",
-    "Hydra logo" to "The Hydra logo is from the Hydra project (github.com/ja7ad/hydra).",
-    "Rust crates" to "jni, tokio, rustls, ring, and other crates linked into libhydrang.so are licensed under MIT, Apache-2.0, ISC, BSD or similar permissive licences; see THIRD-PARTY-NOTICES.md in the source repository.",
-    "AndroidX, Jetpack Compose, Material icons" to "Copyright The Android Open Source Project. Licensed under the Apache License 2.0.",
-    "Kotlin, kotlinx.coroutines" to "Copyright JetBrains s.r.o. and contributors. Licensed under the Apache License 2.0.",
-    "MIT License" to "Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions: The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software. THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.",
-    "Apache License 2.0" to "Licensed under the Apache License, Version 2.0 (the \"License\"); you may not use this file except in compliance with the License. You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0. Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an \"AS IS\" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.",
-)
