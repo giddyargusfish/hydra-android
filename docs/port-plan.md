@@ -15,7 +15,7 @@ and queue/scheduler fields were re-typed as data.
 |---|---|
 | M0 spike: one download through libhydra, CI debug APK | merged (#1, #2) |
 | M1 manager: list, robust pause/resume, FGS, network handover | merged (#3) |
-| M2 desktop parity (this section) | in review (#4) |
+| M2 desktop parity (this section) | merged (#4) |
 | 0.5.0 Instinct 0.4.18 merge: video, torrents, menus, settings | draft (#5) |
 
 Legend: `[x]` verified on a device · `[~]` implemented, builds in CI, **not
