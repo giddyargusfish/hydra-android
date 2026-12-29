@@ -23,6 +23,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import io.github.giddyargusfish.hydrang.video.VideoRequest
+import io.github.giddyargusfish.hydrang.video.VideoTasks
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -63,6 +65,12 @@ data class DownloadItem(
     val saving: Boolean,
     val meta: JobMeta = JobMeta(),
     val blockedByQuota: Boolean = false,
+    /** Which engine runs it: hydra (HTTP/FTP), yt-dlp (video) or libtorrent. */
+    val kind: JobKind = JobKind.HTTP,
+    /** Engine-specific status line ("Merging video and audio", "Seeding, ratio 0.42"). */
+    val detail: String = "",
+    /** Torrent peers / seeds, video format, … shown in Properties. */
+    val extra: Map<String, String> = emptyMap(),
 ) {
     val fraction: Float get() = if (total > 0) (downloaded.toDouble() / total).toFloat().coerceIn(0f, 1f) else 0f
     val category: String get() = meta.category
@@ -121,7 +129,7 @@ data class SourceInfo(
  * Queues sit on top of "wanted": a running queue marks its next members
  * wanted, up to its files-at-once, as earlier ones finish.
  */
-class DownloadManager private constructor(private val context: Context) {
+class DownloadManager private constructor(private val context: Context) : TaskListener {
 
     companion object {
         @Volatile private var instance: DownloadManager? = null
@@ -181,20 +189,31 @@ class DownloadManager private constructor(private val context: Context) {
     @Volatile private var quotaBlocked = false
     private var lastTotalBytes = -1L
 
+    /** yt-dlp (video sites) and libtorrent jobs, in the same list as hydra's. */
+    private val engines = ArrayList<TaskEngine>()
+    lateinit var video: VideoTasks
+        private set
+
+    private fun engineFor(id: Long): TaskEngine? = engines.firstOrNull { it.owns(id) }
+
     init {
         loadMeta()
+        video = VideoTasks(context, File(workDir, ".video"), this) { _settings.value }
+        engines += video
+        createTorrentEngine()?.let { engines += it }
         HydraNative.setMaxJobs(engine, _settings.value.maxDownloads)
         runCatching { HydraNative.setLogLevel(engine, _settings.value.logLevel) }
         val restored = runCatching { HydraNative.engineRestore(engine) }
             .onFailure { Log.w(TAG, "restore failed", it) }
             .getOrDefault(0)
         AppLog.i("engine libhydra $engineVersion started, restored $restored job(s)")
-        val known = HydraNative.listJobs(engine).toSet()
+        val hydraIds = HydraNative.listJobs(engine).toSet()
+        val known = hydraIds + engines.flatMap { it.ids() }
         synchronized(lock) {
             wanted.retainAll(known)
             meta.keys.retainAll(known)
             // Jobs from M1 (or created before metadata existed) get metadata now.
-            for (id in known) if (id !in meta) {
+            for (id in hydraIds) if (id !in meta) {
                 val s = runCatching { HydraNative.jobStrings(engine, id) }.getOrNull()
                 val n = runCatching { HydraNative.jobNumbers(engine, id) }.getOrNull()
                 val name = s?.let { File(it[1]).name.ifBlank { it[2] } } ?: ""
@@ -207,7 +226,7 @@ class DownloadManager private constructor(private val context: Context) {
             }
             prefs.edit().remove("saved").apply()
             // Credentials and per-job limits the engine does not keep across restarts.
-            meta.forEach { (id, m) ->
+            meta.filterKeys { engineFor(it) == null }.forEach { (id, m) ->
                 if (m.user.isNotEmpty()) call { HydraNative.jobSetCredentials(engine, id, m.user, m.password) }
                 if (m.speedLimit > 0) call { HydraNative.jobSetMaxBytesPerSecond(engine, id, m.speedLimit) }
             }
@@ -311,6 +330,35 @@ class DownloadManager private constructor(private val context: Context) {
         }.getOrElse { AddResult.Failed(it.message ?: "Could not add the download") }
     }
 
+    /** Adds a video-site download (yt-dlp). */
+    fun addVideo(request: VideoRequest): AddResult {
+        val url = request.url.trim()
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return AddResult.Failed("Enter an http or https video link")
+        return runCatching {
+            val id = video.add(request.copy(url = url))
+            val name = request.title.ifBlank { url }
+            synchronized(lock) {
+                meta[id] = JobMeta(
+                    category = request.category ?: if (request.quality == "audio") "Music" else "Video",
+                    queue = request.queue,
+                    queueOrder = System.currentTimeMillis(),
+                    description = request.description,
+                    referer = request.referer,
+                    lastTryAt = if (request.startNow) System.currentTimeMillis() else 0,
+                )
+                if (request.startNow) wanted += id
+                persistLocked()
+            }
+            AppLog.i("added video $name")
+            reconcile()
+            if (request.startNow || queueRunning(request.queue)) DownloadService.ensureRunning(context)
+            AddResult.Added(id)
+        }.getOrElse { AddResult.Failed(it.message ?: "Could not add the video") }
+    }
+
+    /** True for links yt-dlp should handle rather than a plain file download. */
+    fun looksLikeVideoSite(url: String): Boolean = VideoSites.matches(url)
+
     fun isMetalink(source: String): Boolean {
         val path = source.substringBefore('?').substringBefore('#').lowercase()
         return path.endsWith(".metalink") || path.endsWith(".meta4")
@@ -371,9 +419,19 @@ class DownloadManager private constructor(private val context: Context) {
             ids.forEach { retryAt -= it }
             persistLocked()
         }
-        ids.forEach { id -> call { HydraNative.jobPause(engine, id) } }
+        ids.forEach { pauseJob(it) }
         snapshotSoon()
         refresh()
+    }
+
+    private fun pauseJob(id: Long) {
+        val e = engineFor(id)
+        if (e != null) call { e.pause(id) } else call { HydraNative.jobPause(engine, id) }
+    }
+
+    private fun jobState(id: Long): JobState? {
+        val e = engineFor(id)
+        return if (e != null) e.state(id) else runCatching { JobState.from(HydraNative.jobNumbers(engine, id)[0].toInt()) }.getOrNull()
     }
 
     fun resume(id: Long) = resume(listOf(id))
@@ -401,7 +459,7 @@ class DownloadManager private constructor(private val context: Context) {
             persistLocked()
             copy
         }
-        ids.forEach { id -> call { HydraNative.jobPause(engine, id) } }
+        ids.forEach { pauseJob(it) }
         snapshotSoon()
         refresh()
     }
@@ -435,11 +493,16 @@ class DownloadManager private constructor(private val context: Context) {
             retryAt -= id
             persistLocked()
         }
-        if (item != null && !item.state.isTerminal && item.state != JobState.CREATED) {
-            call { HydraNative.jobCancel(engine, id, deleteFile) }
-            waitTerminal(id)
+        val ext = engineFor(id)
+        if (ext != null) {
+            call { ext.remove(id, deleteFile) }
+        } else {
+            if (item != null && !item.state.isTerminal && item.state != JobState.CREATED) {
+                call { HydraNative.jobCancel(engine, id, deleteFile) }
+                waitTerminal(id)
+            }
+            call { HydraNative.jobRemove(engine, id) }
         }
-        call { HydraNative.jobRemove(engine, id) }
         if (deleteFile && item != null) {
             File(item.outputPath).delete()
             item.savedUri?.let { deleteContent(it) }
@@ -466,6 +529,14 @@ class DownloadManager private constructor(private val context: Context) {
     fun redownload(id: Long) {
         scope.launch {
             val item = _items.value.firstOrNull { it.id == id } ?: return@launch
+            if (item.kind == JobKind.VIDEO) {
+                video.copyOf(id)?.let { req -> addVideo(req.copy(startNow = true)) }
+                return@launch
+            }
+            if (item.kind == JobKind.TORRENT) {
+                torrentRecheck(id)
+                return@launch
+            }
             if (item.state == JobState.COMPLETED) {
                 // A completed job can't be restarted; add it again with the same settings.
                 val m = item.meta
@@ -488,12 +559,13 @@ class DownloadManager private constructor(private val context: Context) {
     }
 
     fun setJobSpeedLimit(id: Long, bps: Long) {
-        call { HydraNative.jobSetMaxBytesPerSecond(engine, id, bps) }
+        val ext = engineFor(id)
+        if (ext != null) call { ext.setSpeedLimit(id, bps) } else call { HydraNative.jobSetMaxBytesPerSecond(engine, id, bps) }
         updateMeta(id) { it.copy(speedLimit = bps) }
     }
 
     fun setCredentials(id: Long, user: String, password: String) {
-        call { HydraNative.jobSetCredentials(engine, id, user.ifBlank { null }, password.ifBlank { null }) }
+        if (engineFor(id) == null) call { HydraNative.jobSetCredentials(engine, id, user.ifBlank { null }, password.ifBlank { null }) }
         updateMeta(id) { it.copy(user = user, password = password) }
     }
 
@@ -532,6 +604,7 @@ class DownloadManager private constructor(private val context: Context) {
         val item = _items.value.firstOrNull { it.id == id } ?: return "Download not found"
         val name = sanitize(newName)
         if (item.state.isActive) return "Stop the download before renaming it"
+        if (item.kind != JobKind.HTTP && item.savedUri == null) return "Video and torrent downloads can be renamed once they are finished"
         val saved = item.savedUri
         return runCatching {
             if (saved != null) {
@@ -544,15 +617,17 @@ class DownloadManager private constructor(private val context: Context) {
                 }
             }
             val target = File(File(item.outputPath).parentFile ?: workDir, name)
-            if (File(item.outputPath).exists()) File(item.outputPath).renameTo(target)
-            HydraNative.jobSetOutputPath(engine, id, target.absolutePath)
+            if (item.kind == JobKind.HTTP) {
+                if (File(item.outputPath).exists()) File(item.outputPath).renameTo(target)
+                HydraNative.jobSetOutputPath(engine, id, target.absolutePath)
+            }
             snapshotSoon()
             refresh()
             null
         }.getOrElse { it.message ?: "Rename failed" }
     }
 
-    fun sources(id: Long): List<SourceInfo> = runCatching {
+    fun sources(id: Long): List<SourceInfo> = if (engineFor(id) != null) emptyList() else runCatching {
         HydraNative.jobSources(engine, id).mapNotNull { line ->
             val p = line.split('\t')
             if (p.size < 7) null else SourceInfo(p[0], p[1].toLongOrNull() ?: 0, p[2].toLongOrNull() ?: 0, p[3].toLongOrNull() ?: 0, p[4].toLongOrNull() ?: 0, p[5].toLongOrNull() ?: 0, p[6] == "1")
@@ -690,6 +765,7 @@ class DownloadManager private constructor(private val context: Context) {
             AppLog.i("speed limit: ${if (newSettings.speedLimitOn) formatBytes(newSettings.speedLimitBps) + "/s" else "off"}")
         }
         if (old.logLevel != newSettings.logLevel) call { HydraNative.setLogLevel(engine, newSettings.logLevel) }
+        engines.forEach { e -> call { e.applySettings(newSettings) } }
         if (old.quotaOn != newSettings.quotaOn || old.quotaMb != newSettings.quotaMb || old.quotaHours != newSettings.quotaHours) {
             quotaBlocked = quotaExceeded()
         }
@@ -799,12 +875,13 @@ class DownloadManager private constructor(private val context: Context) {
     /** Called when the process may be about to die (service stop, timeout). */
     fun snapshotNow() {
         call { HydraNative.engineSnapshot(engine) }
+        engines.forEach { e -> call { e.snapshot() } }
     }
 
     /** Android's foreground-service time limit was hit: stop transfers but keep them wanted. */
     fun suspendForTimeout() {
         val ids = synchronized(lock) { wanted.toList() }
-        ids.forEach { id -> call { HydraNative.jobPause(engine, id) } }
+        ids.forEach { pauseJob(it) }
         snapshotNow()
     }
 
@@ -819,7 +896,21 @@ class DownloadManager private constructor(private val context: Context) {
         val now = System.currentTimeMillis()
         val wantedNow = synchronized(lock) { wanted.toSet() }
         for (id in wantedNow) {
-            val state = runCatching { JobState.from(HydraNative.jobNumbers(engine, id)[0].toInt()) }.getOrNull() ?: continue
+            val state = jobState(id) ?: continue
+            val ext = engineFor(id)
+            if (ext != null) {
+                if (allowed) {
+                    val due = synchronized(lock) { (retryAt[id] ?: 0L) <= now }
+                    when (state) {
+                        JobState.PAUSED, JobState.CREATED, JobState.CANCELLED -> call { ext.start(id) }
+                        JobState.FAILED -> if (due) call { ext.start(id) }
+                        else -> Unit
+                    }
+                } else if (state.isActive) {
+                    call { ext.pause(id) }
+                }
+                continue
+            }
             if (allowed) {
                 val due = synchronized(lock) { (retryAt[id] ?: 0L) <= now }
                 when (state) {
@@ -841,8 +932,28 @@ class DownloadManager private constructor(private val context: Context) {
         return if (q != null && q.schedule.retriesEnabled) q.schedule.retries else _settings.value.maxRetries
     }
 
-    private fun onFailed(id: Long, httpStatus: Int) {
-        val permanent = httpStatus in 400..499 && httpStatus != 408 && httpStatus != 429
+    private fun onFailed(id: Long, httpStatus: Int) =
+        onFailed(id, httpStatus, httpStatus in 400..499 && httpStatus != 408 && httpStatus != 429)
+
+    // ---- TaskListener: video and torrent engines ----------------------
+
+    override fun onTaskChanged() {
+        val now = System.currentTimeMillis()
+        if (now - lastRefresh > 400) refresh()
+    }
+
+    override fun onTaskCompleted(id: Long) {
+        onCompleted(id)
+        refresh()
+    }
+
+    override fun onTaskFailed(id: Long, message: String, permanent: Boolean) {
+        AppLog.w("$message")
+        onFailed(id, 0, permanent)
+        refresh()
+    }
+
+    private fun onFailed(id: Long, httpStatus: Int, permanent: Boolean) {
         val budget = retryBudget(id)
         var gaveUp = false
         synchronized(lock) {
@@ -885,6 +996,8 @@ class DownloadManager private constructor(private val context: Context) {
     // ---- moving finished files out of app storage --------------------
 
     private fun saveToDestination(id: Long) {
+        val ext = engineFor(id)
+        if (ext != null) return saveEngineOutputs(id, ext)
         val strings = runCatching { HydraNative.jobStrings(engine, id) }.getOrNull()
         var uri: String? = null
         var name = "download"
@@ -927,12 +1040,52 @@ class DownloadManager private constructor(private val context: Context) {
         reconcile()
     }
 
+    /** Copies every output of a finished video/torrent job to the chosen folder or Downloads. */
+    private fun saveEngineOutputs(id: Long, ext: TaskEngine) {
+        val s = _settings.value
+        val category = synchronized(lock) { meta[id]?.category } ?: Categories.GENERAL
+        val outputs = runCatching { ext.outputs(id) }.getOrDefault(emptyList()).filter { it.file.exists() }
+        var firstUri: String? = null
+        var allSaved = outputs.isNotEmpty()
+        for (o in outputs) {
+            val sub = listOfNotNull(if (s.categoryFolders) category else null, o.relativeDir.ifBlank { null }).joinToString("/").ifBlank { null }
+            var uri: String? = null
+            if (s.saveTreeUri.isNotBlank()) {
+                uri = runCatching { copyToTree(o.file, Uri.parse(s.saveTreeUri), sub) }
+                    .onFailure { AppLog.w("save to the chosen folder failed: ${it.message}") }.getOrNull()
+            }
+            if (uri == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                uri = runCatching { copyToMediaStore(o.file, sub) }
+                    .onFailure { AppLog.w("save to Downloads failed: ${it.message}") }.getOrNull()
+            }
+            if (uri == null) allSaved = false
+            if (firstUri == null) firstUri = uri
+        }
+        if (allSaved) call { ext.onSaved(id) }
+        val name = _items.value.firstOrNull { it.id == id }?.fileName ?: "download"
+        synchronized(lock) {
+            saving -= id
+            meta[id]?.let { meta[id] = it.copy(savedUri = if (allSaved) firstUri ?: "" else "") }
+            wanted -= id
+            persistLocked()
+        }
+        refresh()
+        val first = synchronized(lock) { notifiedDone.add(id) }
+        if (first && outputs.isNotEmpty()) {
+            AppLog.i("finished $name")
+            Sounds.play(context, s, SoundEvent.COMPLETE)
+            if (s.notifyComplete) Notifications.showCompleted(context, id, name, if (allSaved) firstUri else null)
+        }
+        if (s.removeCompleted) remove(id, deleteFile = false)
+        reconcile()
+    }
+
     private fun mimeFor(name: String): String =
         MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
 
     private fun copyToMediaStore(src: File, subfolder: String?): String {
         val resolver = context.contentResolver
-        val rel = Environment.DIRECTORY_DOWNLOADS + "/HydraNG" + (subfolder?.let { "/" + sanitize(it) } ?: "")
+        val rel = Environment.DIRECTORY_DOWNLOADS + "/HydraNG" + (subfolder?.split('/')?.filter { it.isNotBlank() }?.joinToString("") { "/" + sanitize(it) } ?: "")
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, src.name)
             put(MediaStore.MediaColumns.MIME_TYPE, mimeFor(src.name))
@@ -955,7 +1108,7 @@ class DownloadManager private constructor(private val context: Context) {
     private fun copyToTree(src: File, tree: Uri, subfolder: String?): String {
         val resolver = context.contentResolver
         var parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-        if (subfolder != null) parent = findOrCreateDir(tree, parent, sanitize(subfolder))
+        subfolder?.split('/')?.filter { it.isNotBlank() }?.forEach { part -> parent = findOrCreateDir(tree, parent, sanitize(part)) }
         val doc = DocumentsContract.createDocument(resolver, parent, mimeFor(src.name), src.name)
             ?: error("The folder refused the file")
         try {
@@ -1137,9 +1290,26 @@ class DownloadManager private constructor(private val context: Context) {
                     )
                 }
             }.getOrNull()
-        }.sortedByDescending { item -> item.meta.addedAt }
-        _items.value = list
-        Notifications.updateProgress(context, list)
+        } + engineRows(allowed)
+        _items.value = list.sortedByDescending { item -> item.meta.addedAt }
+        val list2 = _items.value
+        Notifications.updateProgress(context, list2)
+    }
+
+    private fun engineRows(allowed: Boolean): List<DownloadItem> = engines.flatMap { e ->
+        e.rows.value.map { r ->
+            synchronized(lock) {
+                val m = meta[r.id] ?: JobMeta(category = Categories.forName(r.fileName, _settings.value.categories))
+                r.copy(
+                    wanted = r.id in wanted,
+                    waitingForNetwork = r.id in wanted && !allowed && !r.state.isTerminal,
+                    savedUri = m.savedUri?.ifBlank { null },
+                    saving = r.id in saving,
+                    meta = m,
+                    blockedByQuota = quotaBlocked && r.id in wanted && !r.state.isTerminal,
+                )
+            }
+        }
     }
 
     // ---- network -------------------------------------------------------
@@ -1183,7 +1353,8 @@ class DownloadManager private constructor(private val context: Context) {
     }
 
     private fun kickRunning() {
-        _items.value.filter { it.wanted && it.state.isActive }.forEach { item ->
+        // Only hydra rebinds its sockets; yt-dlp and libtorrent cope with a new network themselves.
+        _items.value.filter { it.wanted && it.state.isActive && it.kind == JobKind.HTTP }.forEach { item ->
             call { HydraNative.jobPause(engine, item.id) }
         }
     }
