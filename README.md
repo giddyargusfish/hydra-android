@@ -1,4 +1,70 @@
 <p align="center">
+  <img src="docs/logo.png" alt="Hydra logo" width="140">
+</p>
+
+<h1 align="center">HydraNG</h1>
+
+<p align="center">
+  <strong>An Android download manager built on the Hydra download engine.</strong><br>
+  Kotlin + Jetpack Compose app over <code>libhydra</code>, modelled on the desktop Hydra Download Manager.
+</p>
+
+---
+
+HydraNG is a fork of [Hydra](https://github.com/ja7ad/hydra) by Javad Rajabzadeh. It adds an Android app in
+[`android/`](android/) and a JNI bridge in [`crates/hydra-jni`](crates/hydra-jni). The Rust engine and the desktop
+code below come from the upstream project, which its author has archived (see his note further down).
+
+Current app version: **0.5.0** (versionCode 28), Android 7.0+ (minSdk 24, targetSdk 36), one universal APK for
+arm64-v8a, armeabi-v7a and x86_64. Most features are implemented and build in CI but are **not yet tested on a
+device**; per-feature status is in [docs/port-plan.md](docs/port-plan.md).
+
+## What is in the Android app
+
+- **Downloads through libhydra**: multi-connection file downloads, robust pause/resume, a foreground service, and
+  pausing and resuming across Wi-Fi and mobile network changes.
+- **Desktop-style manager**: Hydra logo and palette (light and dark), toolbar, categories, columns, queues and
+  scheduler, speed limits and profiles, quotas, proxy, properties, metalink, settings export/import, logs.
+- **Video downloads (yt-dlp)** via youtubedl-android: format picker, ffmpeg merge, subtitles, thumbnails,
+  metadata, SponsorBlock, and signed yt-dlp self-updates.
+- **Torrents (libtorrent4j)**: magnets, .torrent links and files, file selection, DHT/LSD/UPnP, encryption,
+  limits, sequential download, seeding rules, and creating .torrent files.
+- **Background reliability**: wake and Wi-Fi locks only while transferring, automatic retries with backoff, and
+  clear pause reasons (no network, VPN required, Wi-Fi only, low battery, low storage, quota, download window).
+- **Expired-link recovery**: an expired link stops the download with a "Refresh address" action; a new link is
+  accepted only when it points to the same file, and the partial data is kept.
+- **Browser-extension receiver** (opt-in, localhost only, each link approved in a notification).
+- **Translations**: UI strings for 29 locales, partly translated, with English fallback.
+
+## Get the app
+
+There are no GitHub Releases yet. Each push to `main` builds a debug APK in the
+[Android (HydraNG) workflow](.github/workflows/android.yml), uploaded as the
+`HydraNG-<version>-universal-debug-apk` artifact. CI debug builds use a throwaway key, so uninstall the previous
+build before installing a new one. HydraNG is not distributed through Google Play.
+
+Build it yourself: see [android/README.md](android/README.md).
+
+## Licence
+
+The HydraNG Android app (`android/`) is **GPL-3.0-or-later**, because it bundles youtubedl-android, an ffmpeg
+build with GPL parts and mutagen. `hydra-jni` and the engine crates (`hya-ffi`, `hya-core`, `hya-net`) stay
+**MIT OR Apache-2.0**. The desktop GUI is used only as a behavioural reference. Details:
+[LICENSING.md](LICENSING.md), [android/THIRD-PARTY-NOTICES.md](android/THIRD-PARTY-NOTICES.md).
+
+## Credits
+
+Hydra, its engine, desktop apps, logo and everything below this line are the work of Javad Rajabzadeh and the
+Hydra contributors, under the licences in [LICENSING.md](LICENSING.md). All upstream credit is theirs.
+
+---
+
+# Upstream Hydra README (by Javad Rajabzadeh)
+
+The text below is the original Hydra README, kept unchanged. Its links, badges and install instructions refer to
+the upstream desktop project, not to HydraNG.
+
+<p align="center">
   <img src="docs/logo.png" alt="HYDRA Logo" width="180">
 </p>
 
