@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # The macOS leg of FFI ABI Conformance runs here only: GitHub's macOS
+  # runners often never pick up a job, which turned every PR red for nothing.
+  schedule:
+    - cron: '37 2 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -152,7 +157,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS only on the nightly schedule and manual runs (see `on:` above).
+        os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       # fetch-depth: 0, and only in this job. The old-header check compiles
