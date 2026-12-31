@@ -23,7 +23,7 @@ jobs:
           fetch-depth: 0
 
       - name: Fetch the unsigned APKs built from main
-        run: gh run download 52885725013 -n HydraNG-0.5.0-release-unsigned -d unsigned -R "$GITHUB_REPOSITORY"
+        run: gh run download 52885725013 -n HydraNG-0.5.0-release-unsigned -D unsigned -R "$GITHUB_REPOSITORY"
 
       - name: Attach signatures and check every file
         run: |
