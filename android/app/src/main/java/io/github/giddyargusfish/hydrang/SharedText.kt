@@ -20,8 +20,7 @@ sealed class SharedText {
         /** Far more than any real list of links; keeps a huge share from stalling the app. */
         const val MAX_CHARS = 100_000
 
-        // Not right after = & or /, so a magnet inside a web link's query stays part of that link.
-        private val magnet = Regex("(?<![=&/])magnet:\\?[^\\s<>]+", RegexOption.IGNORE_CASE)
+        private val magnet = Regex("magnet:\\?[^\\s<>]+", RegexOption.IGNORE_CASE)
         // Not inside a longer scheme: sftp:// is not an ftp:// link.
         private val web = Regex("(?<![A-Za-z0-9])(https?|ftp)://[^\\s\"'<>]+", RegexOption.IGNORE_CASE)
         // Spaces and invisible marks that \s does not cover.
@@ -32,16 +31,22 @@ sealed class SharedText {
 
         /** Drops punctuation of the surrounding sentence. A closing bracket stays if the link opened it. */
         private fun tidy(link: String): String {
+            // Closers without an opener, per bracket kind; counted once, so a long run stays cheap.
+            var round = link.count { it == ')' } - link.count { it == '(' }
+            var square = link.count { it == ']' } - link.count { it == '[' }
+            var curly = link.count { it == '}' } - link.count { it == '{' }
             var end = link.length
             while (end > 0) {
-                val c = link[end - 1]
-                val open = when (c) { ')' -> '('; ']' -> '['; '}' -> '{'; else -> null }
-                val extra = if (open == null) c in TAIL
-                else link.take(end).count { it == c } > link.take(end).count { it == open }
+                val extra = when (val c = link[end - 1]) {
+                    ')' -> round-- > 0
+                    ']' -> square-- > 0
+                    '}' -> curly-- > 0
+                    else -> c in TAIL
+                }
                 if (!extra) break
                 end--
             }
-            return link.take(end)
+            return link.substring(0, end)
         }
 
         fun parse(shared: CharSequence?): SharedText {
@@ -54,9 +59,19 @@ sealed class SharedText {
                 text = if (text[MAX_CHARS].isWhitespace()) cut else cut.dropLastWhile { !it.isWhitespace() }
             }
             text = joined.replace(text, " ")
-            val magnetLink = magnet.find(text)?.value?.let(::tidy)
+            // A magnet inside a web link's query is part of that link, not a magnet of its own.
+            // Both kinds of match come in order, so one pass over each is enough.
+            val webRanges = web.findAll(text).map { it.range }.iterator()
+            var around: IntRange? = null
+            val magnets = magnet.findAll(text).filter { m ->
+                while ((around == null || around!!.last < m.range.first) && webRanges.hasNext()) around = webRanges.next()
+                around?.let { m.range.first > it.first && m.range.first <= it.last } != true
+            }.toList()
+            val magnetLink = magnets.firstOrNull()?.value?.let(::tidy)
             // A magnet's own tracker addresses are not downloads.
-            val links = web.findAll(magnet.replace(text, " ")).map { tidy(it.value) }
+            val rest = StringBuilder(text)
+            magnets.forEach { m -> for (i in m.range) rest.setCharAt(i, ' ') }
+            val links = web.findAll(rest).map { tidy(it.value) }
                 .filter { url -> url.substringAfter("://").takeWhile { it !in "/?#" }.isNotEmpty() }
                 .distinct().toList()
             return when {

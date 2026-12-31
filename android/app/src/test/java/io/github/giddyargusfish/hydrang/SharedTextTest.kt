@@ -64,6 +64,20 @@ class SharedTextTest {
     }
 
     @Test
+    fun magnetAfterAnEqualsSignOrSlashIsStillFound() {
+        val link = "magnet:?xt=urn:btih:abc"
+        listOf("url=$link&tr=http://t.example/a" to "$link&tr=http://t.example/a", "x=$link" to link,
+            "<a href=$link>" to link).forEach { (text, expected) -> assertEquals(text, one(expected), SharedText.parse(text)) }
+        val page = "https://a.example/?$link"
+        assertEquals(one(page), SharedText.parse(page))
+    }
+
+    @Test(timeout = 2_000)
+    fun aLongRunOfClosersIsCheap() {
+        assertEquals(one("https://a.example/"), SharedText.parse("https://a.example/" + ")".repeat(99_000)))
+    }
+
+    @Test
     fun otherSchemesAndEmptyHostsAreNotDownloads() {
         listOf("sftp://a.example/f.iso", "xftp://a.example/f", "https:///", "\u200Bjavascript:x('https://a.example')")
             .forEach { assertEquals(it, SharedText.None, SharedText.parse(it)) }

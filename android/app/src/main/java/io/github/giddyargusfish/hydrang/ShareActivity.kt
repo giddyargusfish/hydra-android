@@ -17,11 +17,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import io.github.giddyargusfish.hydrang.ui.AddUrlDialog
 import io.github.giddyargusfish.hydrang.ui.BatchDialog
 import io.github.giddyargusfish.hydrang.ui.Filter
 import io.github.giddyargusfish.hydrang.ui.HydraTheme
 import io.github.giddyargusfish.hydrang.ui.RefreshAddressDialog
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * A shared link opens the Add dialog over the app it was shared from, instead
@@ -30,6 +34,7 @@ import io.github.giddyargusfish.hydrang.ui.RefreshAddressDialog
 class ShareActivity : ComponentActivity() {
 
     private var askingPermission = false
+    private var importing = false
 
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { finish() }
@@ -74,12 +79,26 @@ class ShareActivity : ComponentActivity() {
                         RefreshAddressDialog(manager, expired, (shared as SharedText.Single).url, onDismiss = ::close) {}
                     else -> AddUrlDialog(
                         manager, (shared as SharedText.Single).url, Filter(),
-                        onDismiss = { if (batch.value == null) close() },
+                        // Import List dismisses first and hands over the list right after,
+                        // so look again once both have run.
+                        onDismiss = { window.decorView.post { if (batch.value == null && !importing) close() } },
                         onAdded = ::added,
-                        onImportList = { batch.value = it },
+                        onImportList = { text ->
+                            if (text.trimStart().startsWith("{")) importExported(manager, text) else batch.value = text
+                        },
                     )
                 }
             }
+        }
+    }
+
+    /** A list exported by HydraNG, picked through Import List. */
+    private fun importExported(manager: DownloadManager, text: String) {
+        importing = true
+        lifecycleScope.launch {
+            val message = withContext(Dispatchers.IO) { manager.importList(text) }
+            Toast.makeText(this@ShareActivity, message, Toast.LENGTH_LONG).show()
+            finish()
         }
     }
 
