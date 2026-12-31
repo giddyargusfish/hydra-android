@@ -46,7 +46,7 @@ It is not distributed through Google Play.
 - App version **0.5.0** (versionCode 28), package `io.github.giddyargusfish.hydrang`.
 - Most other features are implemented and build in CI but are **not yet tested on a device**. The per-feature
   status (verified, implemented but untested, not done) is kept in [docs/port-plan.md](docs/port-plan.md).
-- No signed release has been published yet (see [Install](#install)).
+- The first signed release is **0.5.0** (see [Install](#install)).
 
 ## Features
 
@@ -93,8 +93,10 @@ It is not distributed through Google Play.
 
 ## Install
 
-**Releases:** no signed release is published yet. The first one (0.5.0) is being prepared with a permanent
-release key; its download link will be added here.
+**Releases:** [HydraNG 0.5.0](https://github.com/giddyargusfish/hydra-android/releases/tag/hydrang-v0.5.0)
+is the first signed release: install `HydraNG-0.5.0-arm64-v8a.apk` on most phones and tablets,
+`HydraNG-0.5.0-armeabi-v7a.apk` on 32-bit ARM devices, or `HydraNG-0.5.0-universal.apk` on any of them and
+x86_64.
 
 **CI test builds:** every push builds a debug APK in the
 [Android (HydraNG) workflow](.github/workflows/android.yml), uploaded as the
