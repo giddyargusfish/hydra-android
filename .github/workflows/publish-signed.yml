@@ -1,0 +1,49 @@
+# One-off: publishes HydraNG 0.5.0. Lives only on the release/sign-0.5.0 branch.
+# The APKs are the unsigned builds of main's CI run with the signature block attached; no key is in the repo or CI.
+name: Publish signed release
+
+on:
+  push:
+    branches: [release/sign-0.5.0]
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: hydrang-v0.5.0
+      TARGET: 84bbf37d02c72fb6c9f6b86b0605f78fd01c63cf
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch the unsigned APKs built from main
+        run: gh run download 52885725013 -n HydraNG-0.5.0-release-unsigned -d unsigned -R "$GITHUB_REPOSITORY"
+
+      - name: Attach signatures and check every file
+        run: |
+          set -euo pipefail
+          mkdir out
+          for abi in arm64-v8a armeabi-v7a universal; do
+            python3 release-signing/attach_signature.py "unsigned/app-$abi-release-unsigned.apk" \
+              "release-signing/sig/$abi.bin" "out/HydraNG-0.5.0-$abi.apk"
+          done
+          (cd out && sha256sum -c ../release-signing/SHA256SUMS)
+          signer="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)/apksigner"
+          for f in out/*.apk; do
+            "$signer" verify --print-certs "$f" | grep -i 434d281993fe5dede65f0b50e63694bd908568cb4be49476c58f16e528baef9a
+          done
+
+      - name: Tag and publish
+        run: |
+          set -euo pipefail
+          git config user.name giddyargusfish
+          git config user.email 121609212+giddyargusfish@users.noreply.github.com
+          TZ=America/New_York git tag -a "$TAG" "$TARGET" -m "HydraNG 0.5.0"
+          git push origin "refs/tags/$TAG"
+          gh release create "$TAG" out/*.apk --verify-tag --title "HydraNG 0.5.0" --notes-file release-signing/notes.md
