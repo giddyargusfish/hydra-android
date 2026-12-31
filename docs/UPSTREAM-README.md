@@ -1,6 +1,6 @@
-<!-- This file is the original Hydra README by Javad Rajabzadeh, kept unchanged. It describes the upstream desktop project, not HydraNG. -->
+<!-- This file is the original Hydra README by Javad Rajabzadeh, unchanged except that relative links point one folder up. It describes the upstream desktop project, not HydraNG. -->
 <p align="center">
-  <img src="docs/logo.png" alt="HYDRA Logo" width="180">
+  <img src="../docs/logo.png" alt="HYDRA Logo" width="180">
 </p>
 
 <h1 align="center">Hydra Download Manager (HDM)</h1>
@@ -11,9 +11,9 @@
 </p>
 
 <p align="center">
-  <a href="https://chromewebstore.google.com/detail/hydra-download-manager-in/oieelfilllghmbnhofajpgpmmilfihmo"><img src="docs/img/extension-badges/chrome.png" alt="Available in the Chrome Web Store" height="48"></a>
-  <a href="https://microsoftedge.microsoft.com/addons/detail/hydra-download-manager-in/obemipfpeenmhkdpkobdkeedhdakaoai"><img src="docs/img/extension-badges/edge.png" alt="Get it from Microsoft Edge" height="48"></a>
-  <a href="https://addons.mozilla.org/en-US/firefox/addon/hdm-integration/"><img src="docs/img/extension-badges/firefox.png" alt="Get the Firefox add-on" height="48"></a>
+  <a href="https://chromewebstore.google.com/detail/hydra-download-manager-in/oieelfilllghmbnhofajpgpmmilfihmo"><img src="../docs/img/extension-badges/chrome.png" alt="Available in the Chrome Web Store" height="48"></a>
+  <a href="https://microsoftedge.microsoft.com/addons/detail/hydra-download-manager-in/obemipfpeenmhkdpkobdkeedhdakaoai"><img src="../docs/img/extension-badges/edge.png" alt="Get it from Microsoft Edge" height="48"></a>
+  <a href="https://addons.mozilla.org/en-US/firefox/addon/hdm-integration/"><img src="../docs/img/extension-badges/firefox.png" alt="Get the Firefox add-on" height="48"></a>
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
   <a href="https://docs.rs/hya-core"><img src="https://img.shields.io/docsrs/hya-core?style=flat-square" alt="docs.rs"></a>
   <a href="https://codecov.io/gh/ja7ad/hydra"><img src="https://codecov.io/gh/ja7ad/hydra/graph/badge.svg?token=bQuMUwagma" alt="Coverage"/></a>
   <a href="https://github.com/ja7ad/hydra/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ja7ad/hydra/ci.yml?branch=main&label=CI&style=flat-square" alt="CI Status"></a>
-  <a href="LICENSING.md"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later%20%7C%20MIT%2FApache--2.0-blue?style=flat-square" alt="License"></a>
+  <a href="../LICENSING.md"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later%20%7C%20MIT%2FApache--2.0-blue?style=flat-square" alt="License"></a>
   <img src="https://img.shields.io/badge/rust-2021%20edition-orange?style=flat-square" alt="Rust Edition">
 </p>
 
@@ -85,7 +85,7 @@ Thank you to everyone who supported, tested, or showed interest in Hydra. I hope
 **Hydra Download Manager (HDM)** is an open-source, high-performance network file retriever and download accelerator designed for speed, resilience, and adaptability. It dynamically partitions downloads across multiple connections and independent mirror sources, continuously rebalancing work to maximize throughput without stalling on slow peers. It ships as both a `wget`/`curl`-compatible CLI and a cross-platform desktop download manager with browser integration.
 
 <p align="center">
-  <img src="docs/img/screenshot.jpg" alt="Hydra Download Manager" width="720">
+  <img src="../docs/img/screenshot.jpg" alt="Hydra Download Manager" width="720">
 </p>
 
 ## Key Features
@@ -352,10 +352,10 @@ Install the extension directly from the official store for your browser:
 
 #### Development & Manual Installation
 
-Extension source code and resources are maintained under the [`extensions/`](extensions/) directory:
-- [`extensions/chrome/`](extensions/chrome/) — Chromium MV3 extension source code (shared core).
-- [`extensions/firefox/`](extensions/firefox/) — Firefox MV3 event-page add-on source.
-- [`extensions/safari/`](extensions/safari/) — Safari Web Extension resources.
+Extension source code and resources are maintained under the [`extensions/`](../extensions/) directory:
+- [`extensions/chrome/`](../extensions/chrome/) — Chromium MV3 extension source code (shared core).
+- [`extensions/firefox/`](../extensions/firefox/) — Firefox MV3 event-page add-on source.
+- [`extensions/safari/`](../extensions/safari/) — Safari Web Extension resources.
 
 Every installer also ships pre-built extension packages with the app in both packed (`.zip` / `.xpi`) and unpacked shapes:
 
@@ -373,13 +373,13 @@ Every installer also ships pre-built extension packages with the app in both pac
 
 - **Chrome, Edge, Opera, Brave, Vivaldi, Arc, Chromium** — open `chrome://extensions`
   (`edge://extensions`, `opera://extensions`, …), turn on **Developer mode**, choose
-  **Load unpacked**, and pick the [`extensions/chrome/`](extensions/chrome/) (or bundled `chrome/`) directory. The manifest `key` pins the id to
+  **Load unpacked**, and pick the [`extensions/chrome/`](../extensions/chrome/) (or bundled `chrome/`) directory. The manifest `key` pins the id to
   `jpnonmbbkjdpeebdhkjoliklfhkdcomj` across all Chromium browsers, matching the native-messaging
   host allow-list. The packed `.zip` is the Web Store upload format, and the signed `.crx` is for enterprise policy
   deployment (`ExtensionSettings` / `ExtensionInstallForcelist` against an update manifest you
   host).
 - **Firefox** — open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** and pick
-  [`extensions/firefox/manifest.json`](extensions/firefox/manifest.json) or the packed `.xpi`. Developer Edition, Nightly, and ESR can install it
+  [`extensions/firefox/manifest.json`](../extensions/firefox/manifest.json) or the packed `.xpi`. Developer Edition, Nightly, and ESR can install it
   permanently after setting `xpinstall.signatures.required` to `false` in `about:config`.
 
 ##### Building Extensions from Source
@@ -601,9 +601,9 @@ Wasm plugins remain sandboxed; the bundled torrent library is a trusted in-proce
 component signed by Hydra. On Linux, native plugins require a dynamically linked Hydra host: use
 the CLI included in the desktop bundle, a distro package, or a GNU-target source
 build. The standalone static musl CLI supports Wasm plugins but cannot load native
-libraries. See the [plugin authoring guide](https://github.com/ja7ad/hydra/wiki/Writing,-building,-and-signing-Hydra-plugins), the [Rust guest SDK](crates/hydra-plugin-sdk/),
-[native ABI](crates/hydra-plugin-api/include/hydra-native.h), and
-[torrent plugin](plugins/hydra-torrent/) for working examples.
+libraries. See the [plugin authoring guide](https://github.com/ja7ad/hydra/wiki/Writing,-building,-and-signing-Hydra-plugins), the [Rust guest SDK](../crates/hydra-plugin-sdk/),
+[native ABI](../crates/hydra-plugin-api/include/hydra-native.h), and
+[torrent plugin](../plugins/hydra-torrent/) for working examples.
 
 ---
 
@@ -612,7 +612,7 @@ libraries. See the [plugin authoring guide](https://github.com/ja7ad/hydra/wiki/
 Measured on a Hetzner VPS (Ubuntu 24.04, 2 vCPU), one client process at a time with a
 cooldown between runs, every download verified against a reference SHA-256. `hydra`
 rows marked `default` are a bare `hydra <url>` with no flags. Everything here is
-reproducible with the scripts in [`scripts/benchmark/`](scripts/benchmark/).
+reproducible with the scripts in [`scripts/benchmark/`](../scripts/benchmark/).
 
 ### A fair 100 ms path
 
@@ -622,7 +622,7 @@ no other traffic. Four plain `curl` ranges finish within 10 ms of each other, so
 is fair and the only variable is the client. Mean of three runs.
 
 <p align="center">
-  <img src="docs/img/benchmark-bed-100ms.png" alt="1 GB over a 100 ms path: speed, duration, memory and CPU for every client" width="900">
+  <img src="../docs/img/benchmark-bed-100ms.png" alt="1 GB over a 100 ms path: speed, duration, memory and CPU for every client" width="900">
 </p>
 
 | Application | Config     | Avg speed    | Time to complete | Peak memory | CPU time |
@@ -730,7 +730,7 @@ The ABI is frozen and mechanically enforced. Within ABI 1 no field moves, no
 enumerator is renumbered and no symbol disappears; CI checks the whole layout
 against a committed manifest and compiles every header this project has ever
 published against the library built from the current branch.
-[**docs/ffi/ABI.md**](docs/ffi/ABI.md) is the specification — design
+[**docs/ffi/ABI.md**](../docs/ffi/ABI.md) is the specification — design
 principles, the stability policy, and what the guarantees actually cover.
 
 Every release publishes a prebuilt archive — static library, shared library,
@@ -742,26 +742,26 @@ macOS, Windows, Android and iOS. Any other target builds from source with
 
 | | |
 |---|---|
-| [**The ABI specification**](docs/ffi/ABI.md) | Design principles, the ABI 1 stability policy, ownership, events, enforcement |
-| [Getting started](docs/ffi/README.md) | The contract, the archive layout, sixty seconds of C |
-| [Linux](docs/ffi/linux.md) | glibc vs musl, pkg-config, CMake, containers, systemd |
-| [macOS](docs/ffi/macos.md) | universal binaries, Xcode, App Sandbox, notarisation |
-| [Windows](docs/ffi/windows.md) | MSVC, the static CRT, `hydra.lib` vs `hydra.dll` |
-| [Android](docs/ffi/android.md) | jniLibs, JNI, CMake, `Flow`, background execution |
-| [iOS](docs/ffi/ios.md) | `Hydra.xcframework`, SwiftPM, `AsyncStream`, app lifecycle |
-| [Any other platform](docs/ffi/other-platforms.md) | building for a triple outside the release matrix |
-| [Language bindings](docs/ffi/bindings.md) | Go, Python, C#, Dart, C++, Zig, and writing your own |
+| [**The ABI specification**](../docs/ffi/ABI.md) | Design principles, the ABI 1 stability policy, ownership, events, enforcement |
+| [Getting started](../docs/ffi/README.md) | The contract, the archive layout, sixty seconds of C |
+| [Linux](../docs/ffi/linux.md) | glibc vs musl, pkg-config, CMake, containers, systemd |
+| [macOS](../docs/ffi/macos.md) | universal binaries, Xcode, App Sandbox, notarisation |
+| [Windows](../docs/ffi/windows.md) | MSVC, the static CRT, `hydra.lib` vs `hydra.dll` |
+| [Android](../docs/ffi/android.md) | jniLibs, JNI, CMake, `Flow`, background execution |
+| [iOS](../docs/ffi/ios.md) | `Hydra.xcframework`, SwiftPM, `AsyncStream`, app lifecycle |
+| [Any other platform](../docs/ffi/other-platforms.md) | building for a triple outside the release matrix |
+| [Language bindings](../docs/ffi/bindings.md) | Go, Python, C#, Dart, C++, Zig, and writing your own |
 
-See also [`docs/ffi/ABI.md`](docs/ffi/ABI.md) for the specification,
-[`include/hydra.h`](include/hydra.h) for the published declarations, and
-[`examples/ffi-c/download.c`](examples/ffi-c/download.c) for a complete C
+See also [`docs/ffi/ABI.md`](../docs/ffi/ABI.md) for the specification,
+[`include/hydra.h`](../include/hydra.h) for the published declarations, and
+[`examples/ffi-c/download.c`](../examples/ffi-c/download.c) for a complete C
 client with mirrors, pause and resume.
 
 ---
 
 ## Contributing
 
-Contributions are welcome! Please read the [Contributing Guide](CONTRIBUTING.md) for the project layout, build instructions, pre-submit checks (`fmt`, `clippy`, tests), commit conventions, and how licensing applies to each crate. In short:
+Contributions are welcome! Please read the [Contributing Guide](../CONTRIBUTING.md) for the project layout, build instructions, pre-submit checks (`fmt`, `clippy`, tests), commit conventions, and how licensing applies to each crate. In short:
 
 ```bash
 cargo fmt --all -- --check
@@ -793,8 +793,8 @@ This program will not transfer any information to other networked systems unless
 
 ## License
 
-- The `hydra` CLI binary is licensed under the **GNU General Public License v3.0 or later** ([GPL-3.0-or-later](LICENSE)).
-- The `hydra-core`, `hya-net` and `hya-ffi` libraries are dual-licensed under **MIT** or **Apache-2.0** ([LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE)).
-- The HydraNG Android app (`android/`) is licensed under **GPL-3.0-or-later**; its JNI bridge `hydra-jni` stays MIT or Apache-2.0 ([android/THIRD-PARTY-NOTICES.md](android/THIRD-PARTY-NOTICES.md)).
+- The `hydra` CLI binary is licensed under the **GNU General Public License v3.0 or later** ([GPL-3.0-or-later](../LICENSE)).
+- The `hydra-core`, `hya-net` and `hya-ffi` libraries are dual-licensed under **MIT** or **Apache-2.0** ([LICENSE-MIT](../LICENSE-MIT) / [LICENSE-APACHE](../LICENSE-APACHE)).
+- The HydraNG Android app (`android/`) is licensed under **GPL-3.0-or-later**; its JNI bridge `hydra-jni` stays MIT or Apache-2.0 ([android/THIRD-PARTY-NOTICES.md](../android/THIRD-PARTY-NOTICES.md)).
 
-For more details, see [LICENSING.md](LICENSING.md) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+For more details, see [LICENSING.md](../LICENSING.md) and [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md).

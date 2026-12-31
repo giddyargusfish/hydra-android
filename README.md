@@ -44,7 +44,6 @@ It is not distributed through Google Play.
 ## Status
 
 - App version **0.5.0** (versionCode 28), package `io.github.giddyargusfish.hydrang`.
-- A first download through libhydra has been tested on a phone.
 - Most other features are implemented and build in CI but are **not yet tested on a device**. The per-feature
   status (verified, implemented but untested, not done) is kept in [docs/port-plan.md](docs/port-plan.md).
 - No signed release has been published yet (see [Install](#install)).
@@ -130,7 +129,7 @@ libhydrang.so  ← crates/hydra-jni                 MIT OR Apache-2.0
         │  statically links
         ▼
 libhydra       ← crates/hydra-ffi (C ABI, include/hydra.h)
-  hya-core (scheduler) · hya-net (transport) · hya-stream (HLS/DASH)
+  hya-core (scheduler) · hya-net (transport)
 ```
 
 - `crates/hydra-jni` links only the permissive engine crates and must never depend on the GPL crates
@@ -148,7 +147,7 @@ libhydra       ← crates/hydra-ffi (C ABI, include/hydra.h)
   with ABI tests).
 - **Licensing:** LICENSING.md and the notices cover HydraNG; `.cargo/audit.toml` and `Cargo.lock` updated for
   security advisories.
-- The upstream README is kept unchanged in [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md).
+- The upstream README is kept (only its relative links adjusted) in [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md).
 
 ## Roadmap
 
@@ -165,7 +164,7 @@ From [docs/port-plan.md](docs/port-plan.md):
 | Part | Licence |
 |---|---|
 | HydraNG Android app (`android/`) | GPL-3.0-or-later (it bundles youtubedl-android, an ffmpeg build with GPL parts and mutagen) |
-| `hydra-jni` and the engine crates (`hya-ffi`, `hya-core`, `hya-net`, `hya-stream`) | MIT OR Apache-2.0 |
+| `hydra-jni` and the engine crates (`hya-ffi`, `hya-core`, `hya-net`) | MIT OR Apache-2.0 |
 | Upstream desktop apps and other crates | as listed in [LICENSING.md](LICENSING.md) |
 
 Licence texts: [LICENSE](LICENSE) (GPL-3.0), [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE).
