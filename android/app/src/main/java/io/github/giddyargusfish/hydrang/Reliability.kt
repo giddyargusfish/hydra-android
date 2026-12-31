@@ -101,6 +101,12 @@ object Refetch {
     /** Tries made in a row and the bytes on disk at the last one. */
     data class Tries(val count: Int, val downloaded: Long)
 
+    /** A link as it is kept for asking again: the job holds the login, so it is left out. */
+    fun withoutLogin(url: String): String = url.replaceFirst(Regex("^([A-Za-z]+://)[^/?#]*@"), "$1")
+
+    /** The link to ask: the one the user gave; [current] only for jobs saved without it. */
+    fun address(given: String, current: String): String = given.ifBlank { current }
+
     /** The record for one more try, or null when it is time to give up. */
     fun next(previous: Tries?, downloaded: Long): Tries? {
         val count = if (previous == null || downloaded > previous.downloaded) 1 else previous.count + 1

@@ -20,6 +20,20 @@ class RefetchTest {
     }
 
     @Test
+    fun asksTheLinkTheUserGaveNotWhereItRedirected() {
+        val given = "https://a.example/get/file.zip"
+        val redirected = "https://cdn.example/f?sig=old"
+        assertEquals(given, Refetch.address(given, redirected))
+        assertEquals(redirected, Refetch.address("", redirected))
+    }
+
+    @Test
+    fun theKeptLinkHasNoLogin() {
+        assertEquals("https://a.example/f", Refetch.withoutLogin("https://me:p@ss@a.example/f"))
+        assertEquals("https://a.example/f?to=x@y.example", Refetch.withoutLogin("https://a.example/f?to=x@y.example"))
+    }
+
+    @Test
     fun newDataStartsTheCountAgain() {
         val used = Refetch.Tries(Refetch.MAX_WITHOUT_PROGRESS, 100)
         assertEquals(Refetch.Tries(1, 200), Refetch.next(used, 200))
