@@ -43,4 +43,42 @@ class SharedTextTest {
         val text = first + "x".repeat(SharedText.MAX_CHARS - first.length - 10) + " https://a.example/cut-in-half"
         assertEquals(one("https://a.example/kept"), SharedText.parse(text))
     }
+
+    @Test
+    fun sentencePunctuationIsNotPartOfTheLink() {
+        listOf("See https://a.example/f.zip!", "https://a.example/f.zip?", "[https://a.example/f.zip]",
+            "{https://a.example/f.zip}", "(https://a.example/f.zip).", "https://a.example/f.zip\u3002",
+            "https://a.example/f.zip\u200B", "\uFEFFhttps://a.example/f.zip").forEach {
+            assertEquals(it, one("https://a.example/f.zip"), SharedText.parse(it))
+        }
+        assertEquals(one("https://a.example/Foo_(bar)"), SharedText.parse("(https://a.example/Foo_(bar))"))
+        assertEquals(one("http://[::1]"), SharedText.parse("http://[::1]"))
+    }
+
+    @Test
+    fun joinedLinksAreSeparated() {
+        val both = SharedText.Many("https://a.example/1\nhttps://a.example/2")
+        listOf(",", ";", "\u00A0", "\u200B").forEach {
+            assertEquals(it, both, SharedText.parse("https://a.example/1${it}https://a.example/2"))
+        }
+    }
+
+    @Test
+    fun otherSchemesAndEmptyHostsAreNotDownloads() {
+        listOf("sftp://a.example/f.iso", "xftp://a.example/f", "https:///", "\u200Bjavascript:x('https://a.example')")
+            .forEach { assertEquals(it, SharedText.None, SharedText.parse(it)) }
+    }
+
+    @Test
+    fun magnetsAreTidiedAndKeptWhole() {
+        val link = "magnet:?xt=urn:btih:abc123"
+        assertEquals(one(link), SharedText.parse("Get $link."))
+        assertEquals(one(link), SharedText.parse("<a href=\"$link\">"))
+        assertEquals(one(link), SharedText.parse("$link from https://a.example/page"))
+        val named = "$link&dn=\"name\"&tr=http://t.example/a"
+        assertEquals(one(named), SharedText.parse(named))
+        val inQuery = "https://a.example/go?u=magnet:?xt=urn:btih:abc123"
+        assertEquals(one(inQuery), SharedText.parse(inQuery))
+    }
 }
+
