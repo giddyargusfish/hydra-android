@@ -194,6 +194,7 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
     private val saving = HashSet<Long>()
     private val retries = HashMap<Long, Int>()
     private val retryAt = HashMap<Long, Long>()
+    private val refetches = HashMap<Long, Refetch.Tries>()
     private val notifiedDone = HashSet<Long>()
 
     @Volatile private var online = false
@@ -535,6 +536,7 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
                 wanted += id
                 retries -= id
                 retryAt -= id
+                refetches -= id
                 meta[id]?.let { meta[id] = it.copy(lastTryAt = now, queueGaveUp = false) }
             }
             persistLocked()
@@ -1122,8 +1124,38 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
         when (RetryPolicy.classify(errorCode, httpStatus)) {
             FailureKind.TRANSIENT -> onFailed(id, httpStatus, permanent = false)
             FailureKind.PERMANENT -> onFailed(id, httpStatus, permanent = true)
-            FailureKind.NEEDS_NEW_LINK -> onFailed(id, httpStatus, permanent = true, linkExpired = true)
+            FailureKind.NEEDS_NEW_LINK -> if (!refetch(id, httpStatus)) onFailed(id, httpStatus, permanent = true, linkExpired = true)
         }
+    }
+
+    /**
+     * Goes back to the job's own address for a fresh redirect. The engine takes it
+     * only if size, ETag and Last-Modified still match the partial data, so a
+     * changed file is never spliced in or started over. False when not tried.
+     */
+    private fun refetch(id: Long, httpStatus: Int): Boolean {
+        if (engineFor(id) != null) return false
+        val item = _items.value.firstOrNull { it.id == id } ?: return false
+        val url = item.url
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return false
+        val downloaded = runCatching { HydraNative.jobNumbers(engine, id)[2] }.getOrDefault(item.downloaded)
+        synchronized(lock) {
+            if (id !in wanted) return false
+            refetches[id] = Refetch.next(refetches[id], downloaded) ?: return false
+            // Held back while the address is checked.
+            retryAt[id] = Long.MAX_VALUE
+        }
+        AppLog.i("${item.fileName}: the link expired, asking the original address again")
+        scope.launch {
+            val accepted = runCatching { HydraNative.jobSetUrl(engine, id, url) }
+            synchronized(lock) { retryAt -= id }
+            accepted.onSuccess { reconcile() }.onFailure {
+                AppLog.w("${item.fileName}: ${it.message}")
+                onFailed(id, httpStatus, permanent = true, linkExpired = true)
+                refresh()
+            }
+        }
+        return true
     }
 
     private fun retryPolicy(id: Long) = RetryPolicy(maxAttempts = retryBudget(id))
