@@ -89,6 +89,31 @@ data class RetryPolicy(
     }
 }
 
+/**
+ * An expired link is often only the signed address a stable one redirected to.
+ * Before asking the user for a new link, HydraNG goes back to the address it
+ * was given. This bounds how often: a few tries in a row without new data, so
+ * a link that is really dead cannot loop.
+ */
+object Refetch {
+    const val MAX_WITHOUT_PROGRESS = 3
+
+    /** Tries made in a row and the bytes on disk at the last one. */
+    data class Tries(val count: Int, val downloaded: Long)
+
+    /** A link as it is kept for asking again: the job holds the login, so it is left out. */
+    fun withoutLogin(url: String): String = url.replaceFirst(Regex("^([A-Za-z]+://)[^/?#]*@"), "$1")
+
+    /** The link to ask: the one the user gave; [current] only for jobs saved without it. */
+    fun address(given: String, current: String): String = given.ifBlank { current }
+
+    /** The record for one more try, or null when it is time to give up. */
+    fun next(previous: Tries?, downloaded: Long): Tries? {
+        val count = if (previous == null || downloaded > previous.downloaded) 1 else previous.count + 1
+        return if (count > MAX_WITHOUT_PROGRESS) null else Tries(count, downloaded)
+    }
+}
+
 /** Why a download HydraNG wants running is held back. Ordered by how the user fixes it. */
 enum class PauseReason(val text: String) {
     USER("Paused by you"),

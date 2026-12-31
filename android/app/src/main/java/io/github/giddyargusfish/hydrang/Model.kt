@@ -245,6 +245,8 @@ data class JobMeta(
     /** Content Uri (MediaStore or SAF) of the finished file, "" when it stayed in app storage. */
     val savedUri: String? = null,
     val verified: String = "",
+    /** The link the user gave, without any login in it. The engine only reports where it redirected to. */
+    val address: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("category", category).put("queue", queue ?: JSONObject.NULL).put("queueOrder", queueOrder)
@@ -253,6 +255,7 @@ data class JobMeta(
         .put("speedLimit", speedLimit).put("connections", connections)
         .put("checksumAlgo", checksumAlgo).put("checksumHex", checksumHex).put("referer", referer)
         .put("queueGaveUp", queueGaveUp).put("savedUri", savedUri ?: JSONObject.NULL).put("verified", verified)
+        .put("address", address)
 
     companion object {
         fun fromJson(o: JSONObject): JobMeta {
@@ -275,6 +278,7 @@ data class JobMeta(
                 queueGaveUp = o.optBoolean("queueGaveUp"),
                 savedUri = if (o.isNull("savedUri") || !o.has("savedUri")) null else o.optString("savedUri"),
                 verified = o.optString("verified"),
+                address = o.optString("address"),
             )
         }
     }

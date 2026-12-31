@@ -194,6 +194,7 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
     private val saving = HashSet<Long>()
     private val retries = HashMap<Long, Int>()
     private val retryAt = HashMap<Long, Long>()
+    private val refetches = HashMap<Long, Refetch.Tries>()
     private val notifiedDone = HashSet<Long>()
 
     @Volatile private var online = false
@@ -375,6 +376,7 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
                     queueOrder = System.currentTimeMillis(),
                     description = request.description,
                     mirrors = urls.drop(1),
+                    address = Refetch.withoutLogin(main),
                     user = user, password = password,
                     speedLimit = request.speedLimit,
                     connections = request.connections,
@@ -535,6 +537,7 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
                 wanted += id
                 retries -= id
                 retryAt -= id
+                refetches -= id
                 meta[id]?.let { meta[id] = it.copy(lastTryAt = now, queueGaveUp = false) }
             }
             persistLocked()
@@ -583,6 +586,7 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
         synchronized(lock) {
             wanted -= id
             retryAt -= id
+            refetches -= id
             persistLocked()
         }
         val ext = engineFor(id)
@@ -702,6 +706,7 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
         }
         try {
             HydraNative.jobSetUrl(engine, id, url)
+            updateMeta(id) { it.copy(address = Refetch.withoutLogin(url)) }
         } catch (t: Throwable) {
             val raw = t.message ?: "The new link was refused"
             AppLog.w("new address refused: $raw")
@@ -1122,8 +1127,39 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
         when (RetryPolicy.classify(errorCode, httpStatus)) {
             FailureKind.TRANSIENT -> onFailed(id, httpStatus, permanent = false)
             FailureKind.PERMANENT -> onFailed(id, httpStatus, permanent = true)
-            FailureKind.NEEDS_NEW_LINK -> onFailed(id, httpStatus, permanent = true, linkExpired = true)
+            FailureKind.NEEDS_NEW_LINK -> if (!refetch(id, httpStatus)) onFailed(id, httpStatus, permanent = true, linkExpired = true)
         }
+    }
+
+    /**
+     * Goes back to the job's own address for a fresh redirect. The engine takes it
+     * only if size, ETag and Last-Modified still match the partial data, so a
+     * changed file is never spliced in or started over. False when not tried.
+     */
+    private fun refetch(id: Long, httpStatus: Int): Boolean {
+        if (engineFor(id) != null) return false
+        val item = _items.value.firstOrNull { it.id == id } ?: return false
+        val url = Refetch.address(item.meta.address, item.url)
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return false
+        val downloaded = runCatching { HydraNative.jobNumbers(engine, id)[2] }.getOrDefault(item.downloaded)
+        synchronized(lock) {
+            if (id !in wanted) return false
+            refetches[id] = Refetch.next(refetches[id], downloaded) ?: return false
+            // Held back while the address is checked.
+            retryAt[id] = Long.MAX_VALUE
+        }
+        AppLog.i("${item.fileName}: the link expired, asking the original address again")
+        scope.launch {
+            val accepted = runCatching { HydraNative.jobSetUrl(engine, id, url) }
+            // Resume and Pause clear the hold; then the check no longer decides anything.
+            val stillHeld = synchronized(lock) { retryAt.remove(id) == Long.MAX_VALUE }
+            accepted.onSuccess { reconcile() }.onFailure {
+                AppLog.w("${item.fileName}: ${it.message}")
+                if (stillHeld) onFailed(id, httpStatus, permanent = true, linkExpired = true)
+                refresh()
+            }
+        }
+        return true
     }
 
     private fun retryPolicy(id: Long) = RetryPolicy(maxAttempts = retryBudget(id))
@@ -1180,6 +1216,7 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
         synchronized(lock) {
             retries -= id
             retryAt -= id
+            refetches -= id
             if (meta[id]?.savedUri != null || id in saving) return
             saving += id
         }
@@ -1509,7 +1546,7 @@ class DownloadManager private constructor(private val context: Context) : TaskLi
             val at = retryAt[id]
             return when {
                 errorCode == EngineError.LINK_EXPIRED -> context.tr("The link expired; refresh the address to continue")
-                wantedNow && at != null && holds.isEmpty() -> {
+                wantedNow && at != null && at != Long.MAX_VALUE && holds.isEmpty() -> {
                     val secs = ((at - now) / 1000).coerceAtLeast(0)
                     context.tr("Retrying in") + " ${secs}s (${retries[id] ?: 0}/${retryBudget(id)})"
                 }
