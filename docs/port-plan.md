@@ -16,7 +16,8 @@ and queue/scheduler fields were re-typed as data.
 | M0 spike: one download through libhydra, CI debug APK | merged (#1, #2) |
 | M1 manager: list, robust pause/resume, FGS, network handover | merged (#3) |
 | M2 desktop parity (this section) | merged (#4) |
-| 0.5.0 Instinct 0.4.18 merge: video, torrents, menus, settings | draft (#5) |
+| 0.5.0 Instinct 0.4.18 merge: video, torrents, menus, settings | merged (#5, #6) |
+| Background reliability and expired-link recovery | merged (#7) |
 
 Legend: `[x]` verified on a device · `[~]` implemented, builds in CI, **not
 yet tested on a device** · `[ ]` not done, with the reason or plan.
@@ -257,7 +258,7 @@ are written fresh in `android/tools/i18n/core.py` (generated into
   Properties explanations) falls back to English. Plan: extend `core.py`;
   native-speaker review welcome, the translations are machine-quality.
 
-## Instinct 0.4.18 merge (0.5.0, draft PR #5)
+## Instinct 0.4.18 merge (0.5.0, PRs #5, #6)
 
 Rebuilds, in our own code, the features of the HydraNG 0.4.18 APK built by
 "Instinct AI" (APK only, no source). The APK and a screen recording of its
@@ -317,7 +318,7 @@ out (yt-dlp downloads fragments itself, hydra handles plain files).
 - [~] App relicensed to GPL-3.0-or-later; hydra-jni and engine crates stay MIT OR Apache-2.0; CI licence guard checks hydra-jni's graph for GPL crates and licence changes
 - [~] Third-party notices: in-app (About > Third-party notices) and `android/THIRD-PARTY-NOTICES.md`
 
-## Background reliability and expired-link recovery (draft PR)
+## Background reliability and expired-link recovery (PR #7)
 
 Independent implementation of behaviours seen in Pull and Maglev (both
 GPL-3.0-only); ideas only, no code copied. See the PR description.
