@@ -86,7 +86,7 @@ It is not distributed through Google Play.
 ## Requirements
 
 - Android 7.0 or newer (minSdk 24, targetSdk 36).
-- One universal APK for arm64-v8a, armeabi-v7a and x86_64 (32-bit x86 is not supported).
+- Three APKs per release: arm64-v8a, armeabi-v7a and universal (arm64-v8a, armeabi-v7a and x86_64; 32-bit x86 is not supported).
 - Permissions: internet and network state, foreground service (dataSync on Android 10–13, specialUse on 14+),
   wake lock and Wi-Fi state while transferring, notifications, exact alarms (scheduler) and start on boot (resume
   scheduled queues).

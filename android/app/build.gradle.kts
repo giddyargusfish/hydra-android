@@ -22,12 +22,12 @@ android {
         versionCode = 28
         versionName = "0.5.0"
 
-        // One universal APK with every ABI HydraNG builds libhydrang for
-        // (Giddy, 2026-12-29): no per-ABI splits. 32-bit x86 is left out
-        // because libhydrang is not built for it; the yt-dlp, ffmpeg and
-        // libtorrent natives for x86 are filtered out with it.
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        // 32-bit x86 is left out because libhydrang is not built for it.
+        // With -PabiSplits (release builds) the splits block below picks the ABIs instead.
+        if (!project.hasProperty("abiSplits")) {
+            ndk {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            }
         }
     }
 
@@ -53,10 +53,13 @@ android {
         buildConfig = true
     }
 
-    // No ABI splits: a single universal APK.
+    // Every release ships arm64-v8a, armeabi-v7a and universal APKs (-PabiSplits).
     splits {
         abi {
-            isEnable = false
+            isEnable = project.hasProperty("abiSplits")
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = true
         }
     }
 
@@ -66,6 +69,8 @@ android {
             // that it unpacks from nativeLibraryDir at first start, so the
             // libraries must be extracted on install (extractNativeLibs=true).
             useLegacyPackaging = true
+            // Keeps 32-bit x86 out of the universal APK when abiFilters is off.
+            excludes += "lib/x86/**"
         }
         resources {
             excludes += setOf("META-INF/DEPENDENCIES", "META-INF/LICENSE*", "META-INF/NOTICE*")
