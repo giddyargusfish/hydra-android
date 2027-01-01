@@ -258,7 +258,7 @@ mod tests {
     }
 
     /// #277: SourceForge answered `403` to the configured browser
-    /// `User-Agent` and serves `hydra/…`, `curl/…` and `Wget/…`.
+    /// `User-Agent` and serves `hydra/…` and `Wget/…`.
     #[tokio::test]
     async fn a_request_refused_for_posing_as_a_browser_is_asked_under_its_own_name() {
         const POSED: &str = "Mozilla/5.0 (Windows NT 6.1; Trident/7.0; rv:11.0) like Gecko";

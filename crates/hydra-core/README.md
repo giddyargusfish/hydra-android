@@ -3,7 +3,7 @@
 I/O-free multi-source download scheduler: interval algebra, divergence-triggered
 repair, and liveness — as a pure state machine.
 
-`hya-core` is the scheduler kernel of [HYDRA](https://github.com/ja7ad/hydra).
+`hya-core` is the scheduler kernel of [HYDRA](https://github.com/Sensifai-BV/hydra).
 It decides *which connection should fetch which byte range next* when an object
 is being pulled from one or more mirrors over range requests. It contains **no
 sockets, no clock, no async runtime, and no `unsafe`** (`#![forbid(unsafe_code)]`),
@@ -91,15 +91,15 @@ There is no step 4: the scheduler never blocks, sleeps, or reads a clock.
 
 The libraries are deliberately permissive so they remain usable as dependencies;
 only the assembled tool is copyleft. See
-[LICENSING.md](https://github.com/ja7ad/hydra/blob/main/LICENSING.md) for the
+[LICENSING.md](https://github.com/Sensifai-BV/hydra/blob/main/LICENSING.md) for the
 reasoning.
 
 ## License
 
 Licensed under either of
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](https://github.com/ja7ad/hydra/blob/main/LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](https://github.com/ja7ad/hydra/blob/main/LICENSE-MIT))
+- Apache License, Version 2.0 ([LICENSE-APACHE](https://github.com/Sensifai-BV/hydra/blob/main/LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](https://github.com/Sensifai-BV/hydra/blob/main/LICENSE-MIT))
 
 at your option.
 

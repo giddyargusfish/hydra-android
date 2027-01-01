@@ -1111,8 +1111,8 @@ pub unsafe extern "C" fn hydra_job_resume(
 /// A job that is not running is cancelled synchronously; a running one is asked
 /// to stop and reaches the terminal state when its transfer unwinds.
 ///
-/// Thread-safe. Non-blocking. May remove a file when `mode` is
-/// `HYDRA_CANCEL_REMOVE_PARTIAL`.
+/// Thread-safe. Non-blocking. With `HYDRA_CANCEL_REMOVE_PARTIAL` the output file
+/// is removed if the job wrote to it, and otherwise left alone.
 ///
 /// # Safety
 ///
@@ -1160,20 +1160,9 @@ pub unsafe extern "C" fn hydra_job_cancel(
         };
         if !running {
             // Nothing is executing, so nothing will observe the stop flag: take
-            // the job to its terminal state here. The file is removed only if
-            // an attempt ever ran: before that, whatever sits at the destination
-            // is the host's, not a partial download.
+            // the job to its terminal state here.
             if stop == Stop::CancelRemove {
-                let (path, ran) = {
-                    let g = job.lock();
-                    (g.output_path.clone(), g.started_at_ms != 0)
-                };
-                if ran {
-                    let _ = std::fs::remove_file(&path);
-                }
-                let mut g = job.lock();
-                g.held.clear();
-                g.progress.bytes_downloaded = 0;
+                job.lock().discard_partial();
             }
             {
                 let mut g = job.lock();
@@ -1365,7 +1354,10 @@ pub unsafe extern "C" fn hydra_job_set_output_path(
                     ),
                 );
             }
-            g.output_path = p;
+            if g.output_path != p {
+                g.wrote_output = false;
+                g.output_path = p;
+            }
         }
         persist::autosave(&eng);
         E::HYDRA_OK

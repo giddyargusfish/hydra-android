@@ -19,8 +19,8 @@
 //!
 //! # Consent
 //!
-//! [`Import::store`] names the exact file that was read, and the CLI and the
-//! GUI both print it the first time a browser is used in a run. A download
+//! [`Import::store`] names the exact file that was read, and the CLI
+//! prints it the first time a browser is used in a run. A download
 //! manager reading a browser's keychain without saying so is indistinguishable
 //! from malware, and the difference between the two is entirely whether the
 //! user was told.
@@ -725,12 +725,17 @@ struct TempCopy {
 
 impl TempCopy {
     fn of(store: &Path) -> Result<Self, Error> {
+        // The clock alone repeats when two threads copy within its resolution.
+        static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nth = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("hydra-cookies-{}-{stamp}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "hydra-cookies-{}-{stamp}-{nth}",
+            std::process::id()
+        ));
         let lock = |why: String| Error::Locked {
             store: store.to_path_buf(),
             why,
@@ -900,6 +905,21 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn stores_copied_at_the_same_moment_do_not_collide() {
+        let start = std::sync::Barrier::new(16);
+        std::thread::scope(|threads| {
+            for _ in 0..16 {
+                threads.spawn(|| {
+                    start.wait();
+                    for _ in 0..20 {
+                        TempCopy::of(&fixture("ch.sqlite")).unwrap();
+                    }
+                });
+            }
+        });
     }
 
     #[test]

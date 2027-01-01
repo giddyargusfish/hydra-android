@@ -82,6 +82,8 @@ pub struct CollapseDetector {
     /// CUSUM slack: shifts smaller than this fraction are ignored as noise.
     cusum_k: f64,
     health: Health,
+    /// Consecutive samples close to the recent rate.
+    steady: u32,
 }
 
 impl Default for CollapseDetector {
@@ -93,6 +95,15 @@ impl Default for CollapseDetector {
 /// Samples required before the detector will grade anything. Below this it has
 /// no reference level, and grading noise as collapse is worse than not grading.
 pub const WARMUP: u32 = 4;
+
+/// The most evidence kept, in units of the threshold. Enough to stay degraded
+/// through jitter; without a limit a long slow spell takes as long to forgive.
+const CUSUM_CAP: f64 = 3.0;
+
+/// How long, and how closely, a rate must hold before it counts as a level.
+/// Long enough that a fresh collapse is graded before it can be forgiven.
+const SETTLED_SAMPLES: u32 = 14;
+const SETTLED_BAND: f64 = 0.10;
 
 impl CollapseDetector {
     pub fn new() -> Self {
@@ -106,6 +117,7 @@ impl CollapseDetector {
             cusum_h: 2.0,
             cusum_k: 0.25,
             health: Health::Healthy,
+            steady: 0,
         }
     }
 
@@ -135,7 +147,15 @@ impl CollapseDetector {
 
         // CUSUM on the normalised downward deviation, with slack k.
         let dev = (self.long - r) / self.long - self.cusum_k;
-        self.cusum_down = (self.cusum_down + dev).max(0.0);
+        self.cusum_down = (self.cusum_down + dev).clamp(0.0, CUSUM_CAP * self.cusum_h);
+
+        let level = (r - self.short).abs() <= SETTLED_BAND * self.short;
+        self.steady = if level { self.steady + 1 } else { 0 };
+        if self.has_settled_lower() {
+            self.long = self.short;
+            self.cusum_down = 0.0;
+            self.steady = 0;
+        }
 
         let ratio = self.short / self.long;
         self.health = if ratio <= self.ratio_degraded || self.cusum_down >= 2.0 * self.cusum_h {
@@ -154,6 +174,18 @@ impl CollapseDetector {
             // above walks the accumulator back down to zero on its own.
             Health::Healthy
         };
+    }
+
+    /// Has the rate dropped and then stayed put?
+    ///
+    /// A collapse is a rate that is changing; one that holds still is the new
+    /// normal, and judging it by a level the link no longer reaches would keep
+    /// it graded for the rest of the transfer. Below `ratio_degraded` that does
+    /// not apply: a dead mirror is steady too.
+    fn has_settled_lower(&self) -> bool {
+        self.steady >= SETTLED_SAMPLES
+            && self.health.is_suspect_or_worse()
+            && self.short > self.ratio_degraded * self.long
     }
 
     /// Escalate on wall-clock silence, which no rate sample can express: a
@@ -367,5 +399,44 @@ mod tests {
             "once collapse is evident the estimate must follow the SHORT window, got {}",
             d.rate()
         );
+    }
+
+    fn after(rates: &[(f64, usize)]) -> CollapseDetector {
+        let mut d = CollapseDetector::new();
+        for &(rate, n) in rates {
+            (0..n).for_each(|_| d.observe_rate(rate));
+        }
+        d
+    }
+
+    /// The reference froze at the old rate, so a link that settled at a usable
+    /// 45% stayed graded, and was robbed of its ranges, until the end.
+    #[test]
+    fn a_lower_rate_that_holds_becomes_the_new_normal() {
+        assert!(after(&[(4e6, 20), (1.8e6, 8)])
+            .health()
+            .is_suspect_or_worse());
+        let settled = after(&[(4e6, 20), (1.8e6, 200)]);
+        assert_eq!(settled.health(), Health::Healthy);
+        assert!((settled.rate() - 1.8e6).abs() < 1e4);
+        let mut again = settled;
+        (0..12).for_each(|_| again.observe_rate(0.05e6));
+        assert_eq!(again.health(), Health::Degraded);
+    }
+
+    #[test]
+    fn a_collapse_is_not_forgiven_for_being_steady() {
+        for left in [0.03, 0.10, 0.25] {
+            let d = after(&[(4e6, 20), (4e6 * left, 500)]);
+            assert_eq!(d.health(), Health::Degraded, "{left}");
+        }
+    }
+
+    #[test]
+    fn a_long_slow_spell_is_forgiven_as_fast_as_a_short_one() {
+        for spell in [10, 1000] {
+            let d = after(&[(4e6, 20), (1e6, spell), (4e6, 30)]);
+            assert_eq!(d.health(), Health::Healthy, "{spell}");
+        }
     }
 }

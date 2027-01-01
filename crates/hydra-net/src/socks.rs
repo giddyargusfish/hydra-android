@@ -226,7 +226,7 @@ impl Proxy {
     }
 }
 
-/// The `no_proxy` rule, curl-style.
+/// The `no_proxy` rule.
 fn no_proxy_matches(list: &str, host: &str) -> bool {
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() {
@@ -507,7 +507,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_environment_is_read_in_curl_order_with_case_variants() {
+    fn the_environment_is_read_in_order_with_case_variants() {
         let env = |pairs: &'static [(&str, &str)]| {
             move |k: &str| {
                 pairs

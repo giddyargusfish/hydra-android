@@ -270,7 +270,7 @@ pub fn unsupported_reason(scheme: &str) -> &'static str {
         }
         "file" => {
             "file:// is not fetched: there is no transfer to schedule, and reading a local \
-             path through a download manager only risks writing over it. Use cp."
+             path through hydra only risks writing over it. Use cp."
         }
         "gopher" | "gemini" => "that protocol is not supported.",
         _ => "unknown scheme.",

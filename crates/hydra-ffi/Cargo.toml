@@ -1,14 +1,14 @@
 [package]
 name = "hya-ffi"
 # Versioned independently of the product (like hya-core and hya-net): this
-# crate's compatibility promise is about the ABI, not about the CLI/GUI release
+# crate's compatibility promise is about the ABI, not about the CLI release
 # it happens to ship next to. The ABI has its own integer version on top of
 # this one — see `HYDRA_FFI_ABI_VERSION` in `src/lib.rs`.
 version = "1.0.0"
 edition.workspace = true
 # MIT OR Apache-2.0, matching hya-core and hya-net and NOT the GPL CLI: the
 # whole point of this crate is that third parties can embed the engine. It must
-# therefore never gain a dependency on hya-cli, hya-gui or hya-host.
+# therefore never gain a dependency on hya-cli.
 # See LICENSING.md.
 license.workspace = true
 repository.workspace = true

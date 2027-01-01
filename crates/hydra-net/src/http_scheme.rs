@@ -38,6 +38,7 @@ pub fn to_target(t: &Endpoint) -> Target {
         tls: t.tls,
         headers: t.extra_headers.clone(),
         agent: t.agent.clone(),
+        expected: None,
     }
 }
 

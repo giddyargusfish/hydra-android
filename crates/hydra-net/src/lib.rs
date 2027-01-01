@@ -150,8 +150,8 @@ fn target_byte_is_safe(b: u8) -> bool {
 /// address every browser fetches. A space, or any other excluded ASCII
 /// character, fails the same way.
 ///
-/// Encoding here rather than in each URL parser is what gives the CLI, the GUI,
-/// the FFI and the stream front ends one rule, and it leaves the URL as typed
+/// Encoding here rather than in each URL parser is what gives the CLI and
+/// the FFI one rule, and it leaves the URL as typed
 /// wherever it is displayed, written to a resume sidecar, or compared across a
 /// redirect chain.
 ///
@@ -211,9 +211,63 @@ pub struct Target {
     /// absolute form. Carrying it here keeps the proxy decision entirely inside
     /// the transport, so the scheduler core is unchanged.
     pub origin: Option<String>,
+    /// What the probe found here, held against every range response.
+    pub expected: Option<Representation>,
+}
+
+/// The version of an object a transfer was started for.
+///
+/// Mirrors are compared once, before the transfer. Without this, an object
+/// replaced after that is spliced into the old one: the file has the right
+/// length, the run succeeds, and the bytes match neither version.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Representation {
+    pub size: Option<u64>,
+    /// A strong `ETag`. Weak ones and dates may match across different bytes.
+    pub etag: Option<String>,
+}
+
+impl Representation {
+    /// What this probe learned that is strong enough to compare against.
+    pub fn of(probe: &Probe) -> Self {
+        Self {
+            size: Some(probe.size).filter(|&n| n > 0),
+            etag: probe.validator.clone().filter(|_| !probe.weak_validator),
+        }
+    }
+
+    /// Whether a response with this head and total length is another version.
+    /// What the response does not state is not held against it.
+    fn differs(&self, head: &str, total: Option<u64>) -> bool {
+        let resized = matches!((self.size, total), (Some(a), Some(b)) if a != b);
+        let retagged = self.etag.as_deref().is_some_and(|want| {
+            http::header_value(head, "etag").is_some_and(|got| {
+                let got = got.trim();
+                !got.starts_with("W/") && got != want.trim()
+            })
+        });
+        resized || retagged
+    }
 }
 
 impl Target {
+    /// Hold every range response from here to the object `probe` described.
+    pub fn expecting(mut self, probe: &Probe) -> Self {
+        self.expected = Some(Representation::of(probe));
+        self
+    }
+
+    pub(crate) fn check_representation(
+        &self,
+        head: &str,
+        total: Option<u64>,
+    ) -> std::io::Result<()> {
+        match &self.expected {
+            Some(e) if e.differs(head, total) => Err(RangeFault::ObjectChanged.into()),
+            _ => Ok(()),
+        }
+    }
+
     /// Direct origin-form target.
     pub fn direct(host: &str, port: u16, path: &str) -> Self {
         Self {
@@ -224,6 +278,7 @@ impl Target {
             tls: false,
             headers: Vec::new(),
             agent: None,
+            expected: None,
         }
     }
 
@@ -294,9 +349,8 @@ impl Target {
     ///
     /// `source` is the address the USER named — the start of the chain, not the
     /// previous hop. That is what makes `a -> b -> a` restore at `a` what it
-    /// dropped at `b`, and it is the rule curl follows for the same reason: the
-    /// credential was typed for `a`, so leaving `a` is what revokes it and
-    /// returning is what makes it applicable again.
+    /// dropped at `b`: the credential was typed for `a`, so leaving `a` is
+    /// what revokes it and returning is what makes it applicable again.
     ///
     /// Ordinary headers and the `User-Agent` survive every hop. A hop that
     /// leaves the origin drops [`ORIGIN_CREDENTIALS`]: a bearer token typed for
@@ -398,6 +452,7 @@ impl Target {
             tls: false,
             headers: Vec::new(),
             agent: None,
+            expected: None,
         }
     }
 
@@ -420,7 +475,7 @@ impl Target {
     /// An AWS SigV4 presigned URL signs `host` as part of the canonical
     /// request, so a signature minted for `s3q.ait.dtu.dk:9000` is rejected
     /// outright when the request arrives claiming `s3q.ait.dtu.dk` —
-    /// `SignatureDoesNotMatch`, on a URL that is perfectly valid and that curl
+    /// `SignatureDoesNotMatch`, on a URL that is perfectly valid and that other clients
     /// fetches from the same machine a second later. Any object store on a
     /// non-default port was unreachable because of this.
     ///
@@ -533,6 +588,55 @@ pub trait Connector: Send + Sync + 'static {
     fn pool(&self) -> Option<crate::pool::SharedPool<Self::Stream>> {
         None
     }
+
+    /// Where this connector's transfers report bytes read and setup timings.
+    ///
+    /// Default `None`: nothing is counted and the fetch loops pay one `Option`
+    /// test per request.
+    fn telemetry(&self) -> Option<Arc<telemetry::Telemetry>> {
+        None
+    }
+}
+
+/// A connector that reports through a [`telemetry::Telemetry`], whatever it wraps.
+///
+/// It times the whole `connect` as one [`telemetry::Phase::Connect`]; a connector
+/// that can split name lookup, TCP and TLS, like [`TlsCapableConnector`], reports
+/// those itself and needs no wrapper.
+pub struct Metered<C> {
+    inner: Arc<C>,
+    telemetry: Arc<telemetry::Telemetry>,
+}
+
+impl<C> Metered<C> {
+    pub fn new(inner: Arc<C>, telemetry: Arc<telemetry::Telemetry>) -> Self {
+        Self { inner, telemetry }
+    }
+}
+
+impl<C: Connector> Connector for Metered<C> {
+    type Stream = C::Stream;
+
+    fn connect<'a>(
+        &'a self,
+        t: &'a Target,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Self::Stream>> + Send + 'a>> {
+        Box::pin(async move {
+            let started = std::time::Instant::now();
+            let stream = self.inner.connect(t).await?;
+            self.telemetry
+                .record(t, telemetry::Phase::Connect, started.elapsed());
+            Ok(stream)
+        })
+    }
+
+    fn pool(&self) -> Option<crate::pool::SharedPool<Self::Stream>> {
+        self.inner.pool()
+    }
+
+    fn telemetry(&self) -> Option<Arc<telemetry::Telemetry>> {
+        Some(self.telemetry.clone())
+    }
 }
 
 /// Real TCP.
@@ -558,6 +662,7 @@ pub mod guise;
 pub mod http;
 pub mod pool;
 pub mod sink;
+pub mod telemetry;
 pub mod transfer;
 
 pub use cookies::{Cookie, CookieJar};
@@ -567,7 +672,7 @@ pub use guise::{probe_admitted, Guise, BROWSER_USER_AGENT};
 pub use http::{
     describe_status, fetch_object, fetch_range_retry, fetch_small, fetch_small_range,
     fetch_streaming, fetch_streaming_observed, header_all, header_lookup, probe, probe_resilient,
-    probe_size_via_range, probe_via_get, Probe, Redirect,
+    probe_size_via_range, probe_via_get, Probe, RangeFault, Redirect,
 };
 pub use redirect::{html_redirect, html_redirect_target};
 pub use sink::{allocated_bytes, Growth, SparseSink};
@@ -580,7 +685,10 @@ pub use transfer::{
 pub use metalink::{MetaUrl, Metalink, MetalinkFile};
 
 pub use socks::{Proxy, ProxyKind};
-pub use tls::{connect_family, IpFamily, MaybeTls, TlsCapableConnector};
+pub use tls::{
+    connect_family, connect_family_timed, Dialled, IpFamily, MaybeTls, TlsCapableConnector,
+    TlsSettings,
+};
 
 #[cfg(test)]
 mod credential_tests {

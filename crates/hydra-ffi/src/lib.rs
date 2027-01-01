@@ -5,7 +5,7 @@
 // The entire point of this crate is that a third party can embed the engine in
 // an application of their own; copyleft here would defeat that, and Rust's
 // static linking would propagate it to every downstream binary. This crate must
-// therefore never gain a dependency on hya-cli, hya-gui or hya-host.
+// therefore never gain a dependency on hya-cli.
 // See LICENSING.md.
 
 //! # libhydra — C ABI for the hydra download engine

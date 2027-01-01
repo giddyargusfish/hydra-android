@@ -218,7 +218,7 @@ impl CookieJar {
     }
 
     /// Add the pairs of a literal `name=value; name2=value2` string as
-    /// host-only session cookies for `host` (curl's `-b`, wget's `--header`
+    /// host-only session cookies for `host` (the CLI's `-b`, wget's `--header`
     /// replacement).
     ///
     /// Host-only deliberately: the user named one address, and a pair with no

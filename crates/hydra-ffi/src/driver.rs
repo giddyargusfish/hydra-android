@@ -24,7 +24,7 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// Do not split an object finer than this: a range request costs a round trip,
 /// and below a quarter megabyte per connection the setup outweighs the bytes
-/// it could carry. The same rule the CLI and the GUI apply.
+/// it could carry. The same rule the CLI applies.
 const MIN_BYTES_PER_CONNECTION: u64 = 256 * 1024;
 
 /// Connections worth opening for an object of `size` bytes, at most `wanted`.
@@ -229,14 +229,7 @@ fn settle_stopped(engine: &Arc<Engine>, job: &Arc<Job>, generation: u64) {
         }
         Stop::CancelKeep | Stop::CancelRemove => {
             if stop == Stop::CancelRemove {
-                let path = job.lock().output_path.clone();
-                // Best effort: the file may never have been created, and a
-                // cancel that fails because the partial file is already gone is
-                // not a failure the application can act on.
-                let _ = std::fs::remove_file(&path);
-                let mut g = job.lock();
-                g.held.clear();
-                g.progress.bytes_downloaded = 0;
+                job.lock().discard_partial();
             }
             {
                 let mut g = job.lock();
@@ -493,7 +486,7 @@ async fn resolve_one(
         let delta = hop.elapsed().as_secs_f64().clamp(0.05, 45.0);
         return Ok(Resolved {
             url: u,
-            target: t,
+            target: t.expecting(&p),
             probe: p,
             requested: raw.to_string(),
             delta,
@@ -737,7 +730,7 @@ async fn attempt_transfer(
     // the mirror gate refuses.
     let changed = prev_size.is_some_and(|s| s != size)
         || matches!((&prev_validator, &validator), (Some(a), Some(b)) if a != b);
-    if changed {
+    if changed || !reaches(&output, &held) {
         held.clear();
     }
 
@@ -861,7 +854,7 @@ async fn attempt_transfer(
         }
     }
 
-    let sink = Arc::new(SparseSink::create(&output, size).map_err(|e| err::from_io(&e))?);
+    let sink = open_sink(job, &output, size, cancel)?;
 
     {
         let mut g = job.lock();
@@ -965,8 +958,53 @@ async fn attempt_transfer(
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Err(cancelled()),
+        Err(e) if hya_net::RangeFault::of(&e).is_some_and(|f| f.condemns_source()) => {
+            // Ranges can no longer be trusted to come from one object. A single
+            // request for all of it can, so the bytes held are given up for it.
+            crate::log::log_at!(
+                engine,
+                crate::abi::hydra_log_level_t::HYDRA_LOG_WARN,
+                "job {}: {e}; starting over with one plain request",
+                job.id
+            );
+            drop(sink);
+            stream_transfer(engine, job, &conn, &primary.target, &output, cancel).await
+        }
         Err(e) => Err(err::from_io(&e)),
     }
+}
+
+/// Whether the file is still long enough to hold every span recorded for it.
+fn reaches(output: &str, held: &[(u64, u64)]) -> bool {
+    let recorded = held.iter().map(|h| h.1).max().unwrap_or(0);
+    recorded == 0 || std::fs::metadata(output).is_ok_and(|m| m.len() >= recorded)
+}
+
+/// Bring the output to its full length, giving up when the job is stopped: on a
+/// filesystem without holes this writes the whole file.
+fn open_sink(
+    job: &Job,
+    output: &str,
+    size: u64,
+    cancel: &AtomicBool,
+) -> Result<Arc<SparseSink>, Detail> {
+    let absent = is_absent(output);
+    let sink = SparseSink::create_observed(output, size, hya_net::Growth::Measured, |_| {
+        !cancel.load(Ordering::Relaxed)
+    });
+    let filling = matches!(&sink, Err(e) if e.kind() == std::io::ErrorKind::Interrupted);
+    if sink.is_ok() || filling || (absent && !is_absent(output)) {
+        job.lock().wrote_output = true;
+    }
+    sink.map(Arc::new).map_err(|e| match e.kind() {
+        std::io::ErrorKind::Interrupted => cancelled(),
+        _ => err::from_io(&e),
+    })
+}
+
+/// Nothing is at `path`; a path that cannot be examined counts as occupied.
+fn is_absent(path: &str) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Check every chunk against a Metalink `<pieces>` manifest and refetch the
@@ -1239,8 +1277,7 @@ fn progress_observer(
     }
 }
 
-/// One GET, streamed to the destination, for a server offering no ranges or no
-/// size.
+/// [`stream_to_file`], recording whether it touched the destination.
 async fn stream_transfer(
     engine: &Arc<Engine>,
     job: &Arc<Job>,
@@ -1248,6 +1285,26 @@ async fn stream_transfer(
     target: &Target,
     output: &str,
     cancel: &Arc<AtomicBool>,
+) -> Result<(), Detail> {
+    let absent = is_absent(output);
+    let written = Arc::new(AtomicU64::new(0));
+    let done = stream_to_file(engine, job, conn, target, output, cancel, &written).await;
+    if done.is_ok() || written.load(Ordering::Relaxed) > 0 || (absent && !is_absent(output)) {
+        job.lock().wrote_output = true;
+    }
+    done
+}
+
+/// One GET, streamed to the destination, for a server offering no ranges or no
+/// size.
+async fn stream_to_file(
+    engine: &Arc<Engine>,
+    job: &Arc<Job>,
+    conn: &Arc<TlsCapableConnector>,
+    target: &Target,
+    output: &str,
+    cancel: &Arc<AtomicBool>,
+    written: &Arc<AtomicU64>,
 ) -> Result<(), Detail> {
     {
         let mut g = job.lock();
@@ -1265,16 +1322,12 @@ async fn stream_transfer(
         job.id
     );
 
-    // The byte counter the fetch keeps as it writes. Without it this path
-    // reported nothing at all until the last byte arrived — on a large object
-    // that is an hour of a caller seeing zero and assuming a hung transfer.
-    let written = Arc::new(AtomicU64::new(0));
     let pace = pace_for(engine, job);
     let fut = hya_net::fetch_streaming_observed(
         conn.as_ref(),
         target,
         output,
-        &written,
+        written,
         Some(cancel.as_ref()),
         &pace,
     );
@@ -1339,6 +1392,14 @@ async fn ftp_transfer(
 ) -> Result<(), Detail> {
     use hya_net::scheme::Endpoint;
 
+    if job.cfg.proxy.as_ref().is_some_and(|p| !p.kind.is_socks()) {
+        return Err(Detail {
+            code: E::HYDRA_ERR_UNSUPPORTED as u32,
+            message: "ftp:// cannot go through an HTTP proxy; use a SOCKS proxy".into(),
+            ..Default::default()
+        });
+    }
+
     let primary = job.primary_url();
     let u = Url::parse(&primary).map_err(|e| Detail {
         code: E::HYDRA_ERR_INVALID_URL as u32,
@@ -1382,14 +1443,16 @@ async fn ftp_transfer(
     // FTP resumes with REST, which names one offset — so only a contiguous
     // prefix is usable, not the arbitrary span set an HTTP transfer leaves.
     // A different size is a different object, and its prefix is not ours.
-    let start = if job.cfg.resume && prev_size.is_none_or(|s| s == size) {
-        contiguous_prefix(&job.lock().held)
+    let held = job.lock().held.clone();
+    let start = if job.cfg.resume && prev_size.is_none_or(|s| s == size) && reaches(&output, &held)
+    {
+        contiguous_prefix(&held)
     } else {
         0
     }
     .min(size);
 
-    let sink = Arc::new(SparseSink::create(&output, size).map_err(|e| err::from_io(&e))?);
+    let sink = open_sink(job, &output, size, cancel)?;
     {
         let mut g = job.lock();
         g.state = S::HYDRA_JOB_DOWNLOADING as u32;

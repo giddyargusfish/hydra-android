@@ -237,6 +237,9 @@ pub(crate) struct JobState {
     /// the first are left as configured.
     pub primary_url: Option<String>,
     pub output_path: String,
+    /// An attempt created or wrote the file at `output_path`. Until then,
+    /// whatever is there belongs to the application and is never deleted.
+    pub wrote_output: bool,
     pub error: Option<Detail>,
     pub stop: Stop,
     pub sources: Vec<SourceStat>,
@@ -263,6 +266,7 @@ impl JobState {
             fingerprint: None,
             primary_url: None,
             output_path,
+            wrote_output: false,
             error: None,
             stop: Stop::None,
             sources: Vec::new(),
@@ -272,6 +276,17 @@ impl JobState {
             cancel: None,
             generation: 0,
         }
+    }
+
+    /// Give up what was downloaded, for `HYDRA_CANCEL_REMOVE_PARTIAL`.
+    pub(crate) fn discard_partial(&mut self) {
+        if std::mem::take(&mut self.wrote_output) {
+            // Best effort: a cancel that fails because the partial file is
+            // already gone is not a failure the application can act on.
+            let _ = std::fs::remove_file(&self.output_path);
+        }
+        self.held.clear();
+        self.progress.bytes_downloaded = 0;
     }
 
     /// True once the job can no longer change on its own.

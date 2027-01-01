@@ -429,7 +429,7 @@ impl RateLimiter {
         // timers tick at 1 ms, so a 0.3 ms debt sleeps a whole tick, and with
         // the overshoot forgotten every 64 KiB read cost at least 1 ms whatever
         // the cap said. Measured: `--limit-rate 200M` delivered 78 MiB/s and
-        // `400M` delivered 89 MiB/s, against curl at the cap. `BURST_WINDOW`
+        // `400M` delivered 89 MiB/s, against a single-stream client at the cap. `BURST_WINDOW`
         // bounds what a credit can buy, so this shapes the rate rather than
         // opening a loophole in it.
         let floor = now.checked_sub(BURST_WINDOW).unwrap_or(now);
@@ -472,9 +472,8 @@ impl Pace {
     /// Shape against `limiter`, live.
     ///
     /// The limiter is held even when its rate is currently 0 (unlimited): the
-    /// rate is read on every single read, so a cap switched ON mid-transfer —
-    /// the GUI's "Use Speed Limiter" checkbox, `hydra_engine_set_max_bytes_per_second`
-    /// — binds the transfer that is already running.
+    /// rate is read on every single read, so a cap switched ON mid-transfer
+    /// with `hydra_engine_set_max_bytes_per_second` binds the transfer that is already running.
     ///
     /// It used to collapse an unlimited limiter to "no cap" here to save an
     /// atomic load per read. That froze the decision at the instant the transfer
@@ -929,8 +928,7 @@ mod tests {
     /// Regression test: `Pace::shared` collapsed a limiter whose rate was 0 to
     /// "no cap at all", so the decision was frozen when the transfer started.
     /// Every download begun without a limit ignored the limiter for the rest of
-    /// its life — the GUI's "Use Speed Limiter" checkbox and
-    /// `hydra_engine_set_max_bytes_per_second` both wrote a rate that nothing
+    /// its life: `hydra_engine_set_max_bytes_per_second` wrote a rate that nothing
     /// downstream would ever read again, and an 8 MB/s transfer stayed at
     /// 8 MB/s under a 100 KB/s cap.
     #[tokio::test]

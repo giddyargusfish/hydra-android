@@ -1,6 +1,6 @@
 [package]
 name = "hya-core"
-version = "0.5.2"
+version = "0.6.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -13,6 +13,8 @@ readme = "README.md"
 [dev-dependencies]
 proptest = "1"
 criterion = { workspace = true }
+# Reads the JSON trace and writes the per-tick records of `examples/replay.rs`.
+serde_json = { workspace = true }
 
 [[bench]]
 name = "intervals"

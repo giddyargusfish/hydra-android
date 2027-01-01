@@ -18,7 +18,7 @@
  * rules for credentials, rate limits, persistence and destinations. Read it
  * once before writing a binding.
  *
- * https://github.com/ja7ad/hydra/blob/main/docs/ffi/ABI.md
+ * https://github.com/Sensifai-BV/hydra/blob/main/docs/ffi/ABI.md
  *
  * What follows is the short form, for the reader who is already here.
  *
@@ -2001,8 +2001,8 @@ hydra_error_code_t hydra_job_resume(hydra_engine_t *engine,
  * A job that is not running is cancelled synchronously; a running one is asked
  * to stop and reaches the terminal state when its transfer unwinds.
  *
- * Thread-safe. Non-blocking. May remove a file when `mode` is
- * `HYDRA_CANCEL_REMOVE_PARTIAL`.
+ * Thread-safe. Non-blocking. With `HYDRA_CANCEL_REMOVE_PARTIAL` the output file
+ * is removed if the job wrote to it, and otherwise left alone.
  *
  * # Safety
  *

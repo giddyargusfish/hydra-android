@@ -102,6 +102,14 @@ pub struct OriginControl {
     /// a connection — where the correct behaviour is not to fail but to re-request
     /// the remainder promptly.
     pub truncate_every: Arc<AtomicU64>,
+    /// Answer no more than this many bytes of any range (0 = all of it), which
+    /// RFC 9110 §15.3.7 allows a server to do.
+    pub largest_range: Arc<AtomicU64>,
+    /// After this many requests, answer ranges with a `200` (0 = never).
+    pub ignore_ranges_after: Arc<AtomicU64>,
+    /// After this many requests, serve the object under another `ETag`
+    /// (0 = never).
+    pub replaced_after: Arc<AtomicU64>,
     /// Requests this origin has answered, across every connection.
     ///
     /// With `keep_alive` on, comparing this against `connections` is the direct
@@ -156,6 +164,9 @@ impl OriginControl {
             keep_alive: Arc::new(AtomicBool::new(false)),
             close_after_requests: Arc::new(AtomicU64::new(0)),
             truncate_every: Arc::new(AtomicU64::new(0)),
+            largest_range: Arc::new(AtomicU64::new(0)),
+            ignore_ranges_after: Arc::new(AtomicU64::new(0)),
+            replaced_after: Arc::new(AtomicU64::new(0)),
             requests: Arc::new(AtomicU64::new(0)),
             connections: Arc::new(AtomicU64::new(0)),
             served: Arc::new(AtomicU64::new(0)),
@@ -349,7 +360,12 @@ where
     let seq = ctl.requests.fetch_add(1, Ordering::Relaxed) + 1;
     let text = String::from_utf8_lossy(&req).to_string();
     let is_head = text.starts_with("HEAD");
-    let ranges_ok = ctl.ranges.load(Ordering::Relaxed);
+    let past = |limit: &AtomicU64| {
+        let n = limit.load(Ordering::Relaxed);
+        n > 0 && seq > n
+    };
+    let ranges_ok = ctl.ranges.load(Ordering::Relaxed) && !past(&ctl.ignore_ranges_after);
+    let version = if past(&ctl.replaced_after) { "v2-" } else { "" };
 
     // What this origin tells the client about the socket's future. A client that
     // pools a connection whose response said `close` is broken; a client that
@@ -423,6 +439,10 @@ where
             }
         }
     }
+    let largest = ctl.largest_range.load(Ordering::Relaxed);
+    if partial && largest > 0 {
+        hi = hi.min(lo + largest);
+    }
     let len = hi.saturating_sub(lo);
 
     // A chunked framing overrides Content-Length: the two are mutually exclusive
@@ -432,7 +452,7 @@ where
     let head = if chunk_sz > 0 {
         format!(
             "HTTP/1.1 {}\r\nTransfer-Encoding: chunked\r\n{}\
-             Accept-Ranges: bytes\r\nETag: \"synthetic-{size}\"\r\n{conn_hdr}\r\n",
+             Accept-Ranges: bytes\r\nETag: \"synthetic-{version}{size}\"\r\n{conn_hdr}\r\n",
             if partial {
                 "206 Partial Content"
             } else {
@@ -452,14 +472,14 @@ where
     } else if partial {
         format!(
             "HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\nContent-Range: bytes {}-{}/{}\r\n\
-             Accept-Ranges: bytes\r\nETag: \"synthetic-{size}\"\r\n{conn_hdr}\r\n",
+             Accept-Ranges: bytes\r\nETag: \"synthetic-{version}{size}\"\r\n{conn_hdr}\r\n",
             lo,
             hi.saturating_sub(1),
             size
         )
     } else {
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n{}ETag: \"synthetic-{size}\"\r\n{conn_hdr}\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n{}ETag: \"synthetic-{version}{size}\"\r\n{conn_hdr}\r\n",
             if ranges_ok { "Accept-Ranges: bytes\r\n" } else { "Accept-Ranges: none\r\n" }
         )
     };

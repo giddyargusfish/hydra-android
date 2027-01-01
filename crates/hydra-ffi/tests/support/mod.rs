@@ -36,6 +36,10 @@ pub struct Behaviour {
     pub etag: Option<String>,
     /// Send this `Last-Modified`.
     pub last_modified: Option<String>,
+    /// Honour `Range` for this many requests, then answer `200`.
+    pub ranges_until: Option<u64>,
+    /// Serve the object under another `ETag` after this many requests.
+    pub retag_after: Option<u64>,
 }
 
 impl Default for Behaviour {
@@ -50,6 +54,8 @@ impl Default for Behaviour {
             admit_only: None,
             etag: None,
             last_modified: None,
+            ranges_until: None,
+            retag_after: None,
         }
     }
 }
@@ -205,7 +211,8 @@ fn handle(
         let Some(head) = read_head(&mut sock)? else {
             return Ok(());
         };
-        requests.fetch_add(1, Ordering::Relaxed);
+        let seq = requests.fetch_add(1, Ordering::Relaxed) + 1;
+        let past = |limit: Option<u64>| limit.is_some_and(|n| seq > n);
         heads.lock().unwrap().push(head.clone());
         let start = head.lines().next().unwrap_or("");
         let method = start.split(' ').next().unwrap_or("");
@@ -247,7 +254,9 @@ fn handle(
             }
         }
 
-        let mut validator = if b.validator {
+        let mut validator = if past(b.retag_after) {
+            "ETag: \"v2-strong\"\r\n".to_string()
+        } else if b.validator {
             format!("ETag: {}\r\n", b.etag.as_deref().unwrap_or("\"v1-strong\""))
         } else {
             String::new()
@@ -274,7 +283,7 @@ fn handle(
         }
 
         let (lo, hi) = match (b.ranges, range) {
-            (true, Some((lo, hi))) => (lo, hi),
+            (true, Some((lo, hi))) if !past(b.ranges_until) => (lo, hi),
             _ => (0usize, body.len()),
         };
         let slice = &body[lo.min(body.len())..hi.min(body.len())];

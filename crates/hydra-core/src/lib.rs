@@ -43,6 +43,7 @@ pub use plan::{allocate, reserves, SourcePlan};
 pub use ramp::{ConcurrencyRamp, Ramp, Verdict};
 pub use rate::RateMeter;
 pub use sched::{
-    greedy_concurrency, Action, Capability, LimitReason, Scheduler, Source, Stats, NO_PRIORITY,
-    STEAL_QUANTUM,
+    greedy_concurrency, Action, Capability, ConnSnapshot, LimitReason, ProfitTest, RuleSet,
+    Scheduler, Snapshot, Source, SourceSnapshot, Stats, StealConfig, StealGate, StealPolicy,
+    StealQuantum, NO_PRIORITY, STEAL_QUANTUM,
 };

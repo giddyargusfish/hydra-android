@@ -229,14 +229,23 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Control<S> 
 
 /// Open a control connection, greet, log in, and switch to binary mode.
 async fn login<C: Connector>(conn: &Arc<C>, t: &Endpoint) -> io::Result<Control<C::Stream>> {
+    // Connecting anyway would go straight to the server and show it the
+    // address that the proxy was meant to hide.
+    if t.origin.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "FTP cannot go through an HTTP proxy; use a SOCKS proxy",
+        ));
+    }
     let target = crate::Target {
         host: t.host.clone(),
         port: t.port,
         path: t.path.clone(),
-        origin: t.origin.clone().map(|(h, p)| format!("{h}:{p}")),
+        origin: None,
         tls: false,
         headers: Vec::new(),
         agent: None,
+        expected: None,
     };
     let stream = conn.connect(&target).await?;
     let mut c = Control {
@@ -292,6 +301,12 @@ impl<C: Connector> Fetcher for FtpFetcher<C> {
             let mut c = login(&self.conn, t).await?;
             let size = match c.cmd(&format!("SIZE {}", t.path)).await {
                 Ok(r) if r.code == 213 => parse_size(&r.text).unwrap_or(0),
+                Ok(r) if r.code == 550 => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("550 {}", r.text),
+                    ));
+                }
                 // A server without SIZE (it is an RFC 3659 extension) leaves the size
                 // unknown, which the engine handles by streaming rather than failing.
                 _ => 0,
@@ -358,6 +373,7 @@ impl<C: Connector> Fetcher for FtpFetcher<C> {
                 tls: false,
                 headers: Vec::new(),
                 agent: None,
+                expected: None,
             };
             let mut data = self.conn.connect(&dtarget).await?;
             c.send(&format!("RETR {}", t.path)).await?;

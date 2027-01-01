@@ -302,5 +302,5 @@ Everything else is stable.
 MIT **or** Apache-2.0, matching `hya-core` and `hya-net` and deliberately *not*
 the GPL of the `hydra` CLI. Rust links statically, so copyleft here would
 propagate into every application that embeds the engine — which would defeat the
-point. This crate must therefore never gain a dependency on `hya-cli`,
-`hya-gui` or `hya-host`. See [LICENSING.md](../../LICENSING.md).
+point. This crate must therefore never gain a dependency on `hya-cli`.
+See [LICENSING.md](../../LICENSING.md).

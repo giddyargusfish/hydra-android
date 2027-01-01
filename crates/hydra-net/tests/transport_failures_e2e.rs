@@ -68,8 +68,7 @@ async fn an_origin_that_closes_pooled_connections_does_not_stall_the_transfer() 
         }],
         &[8],
     )
-    // The GUI's shipping configuration: the budget is open but only one
-    // connection starts active, so the in-band ramp admits the rest. That is what
+    // The budget is open but only one connection starts active, so the in-band ramp admits the rest. That is what
     // produces a stream of short range requests — and therefore pooled-connection
     // reuse — instead of one maximal range per connection.
     .with_active_limit(1)

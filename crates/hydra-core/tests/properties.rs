@@ -7,7 +7,10 @@
 //! connection idle while holding a pipelined queue it would never start.
 
 use hya_core::intervals::{IntervalSet, Range};
-use hya_core::sched::{greedy_concurrency, Scheduler, Source};
+use hya_core::sched::{
+    greedy_concurrency, ProfitTest, Scheduler, Source, StealConfig, StealGate, StealPolicy,
+    StealQuantum,
+};
 use proptest::prelude::*;
 
 fn src(gamma: f64) -> Source {
@@ -193,6 +196,157 @@ proptest! {
     }
 }
 
+proptest! {
+    /// Every combination of the steal switches keeps both invariants at every
+    /// tick and still finishes, through a rate change that makes steals fire and
+    /// leaves victims holding queued work.
+    #[test]
+    fn every_steal_configuration_keeps_both_invariants(
+        size in 2_000_000u64..40_000_000,
+        rates in prop::collection::vec(100_000u64..4_000_000, 2..6),
+        change_at in 20u32..400,
+        slow_by in 2u64..20,
+        idle in 0usize..3,
+        divergence in any::<bool>(),
+        pair in any::<bool>(),
+        alpha in prop::sample::select(vec![0.0f64, 0.1, 0.5]),
+        quantum in prop::sample::select(vec![StealQuantum::SHIPPED, StealQuantum::Fixed(4096), StealQuantum::Adaptive]),
+        gate in prop::sample::select(vec![StealGate::Off, StealGate::Rem(10.0), StealGate::Rem(200.0), StealGate::Floor]),
+        min_reduction in prop::sample::select(vec![None, Some(0.0f64), Some(0.1), Some(0.5)]),
+    ) {
+        let n = rates.len();
+        let sources: Vec<Source> = rates.iter().map(|r| src(*r as f64)).collect();
+        let config = StealConfig {
+            idle: [StealPolicy::Bytes, StealPolicy::Eta, StealPolicy::Off][idle],
+            divergence,
+            profit: if pair { ProfitTest::Pair } else { ProfitTest::Global },
+            deadband_alpha: alpha,
+            gate,
+            quantum,
+            min_reduction,
+        };
+        let mut s = Scheduler::new(size, sources, &vec![1; n])
+            .with_stall_timeout(5.0)
+            .with_steal_config(config);
+        let dt = 0.02;
+        let (mut now, mut steps) = (0.0f64, 0u32);
+        while !s.is_complete() && steps < 400_000 {
+            s.tick(now);
+            for (j, r) in rates.iter().enumerate() {
+                let r = if j == 0 && steps >= change_at { r / slow_by } else { *r };
+                s.on_bytes(j, (r as f64 * dt) as u64, now, dt);
+            }
+            prop_assert!(s.coverage_holds(), "{:?} coverage broke at t={}", config, now);
+            prop_assert!(s.liveness_holds(), "{:?} livelocked at t={}", config, now);
+            now += dt;
+            steps += 1;
+        }
+        prop_assert!(s.is_complete(), "{:?} stopped at {} of {}", config, s.bytes_held(), size);
+        let st = s.stats;
+        prop_assert!(st.repairs >= st.idle_steals && st.idle_steals >= st.queue_steals);
+        prop_assert!(st.queue_steals >= st.queue_only_steals);
+        prop_assert_eq!(
+            st.idle_ticks,
+            st.idle_steals
+                + st.idle_ticks_no_victim
+                + st.idle_ticks_taker_blocked
+                + st.idle_ticks_declined
+                + st.idle_ticks_gated
+        );
+        if gate == StealGate::Off {
+            prop_assert_eq!(st.idle_ticks_gated + st.gated_repair_ticks, 0);
+        }
+        if min_reduction.is_none() {
+            prop_assert_eq!(st.min_reduction_refusals, 0);
+        }
+        if config.idle == StealPolicy::Off {
+            prop_assert_eq!(st.idle_steals, 0);
+        }
+        if !config.divergence {
+            prop_assert_eq!(st.repairs, st.idle_steals);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// The switches of the late-bound rule (wall-clocked estimation, the rate
+    /// used to size a steal, probes, rate-scaled quantum, the idle victim rule,
+    /// late binding, minimum reduction), in every combination, keep both
+    /// invariants at every tick and still finish, with bytes that arrive in
+    /// bursts, through a rate collapse on one connection and its recovery.
+    #[test]
+    fn every_late_bound_configuration_keeps_both_invariants(
+        size in 8_000_000u64..64_000_000,
+        rates in prop::collection::vec(100_000u64..2_000_000, 2..6),
+        change_at in 10u32..200,
+        slow_by in prop_oneof![4u64..60, Just(5_000u64)],
+        recover_after in prop::sample::select(vec![0u32, 150, 600]),
+        burst in prop::sample::select(vec![1u64, 16_384, 65_536]),
+        clocked in any::<bool>(),
+        victim_rate in 0usize..4,
+        probe in 0usize..3,
+        rate_quantum in any::<bool>(),
+        idle_victim in 0usize..4,
+        topup in any::<bool>(),
+        min_reduction in prop::sample::select(vec![None, Some(0.1f64)]),
+        divergence in any::<bool>(),
+    ) {
+        let n = rates.len();
+        let sources: Vec<Source> = rates.iter().map(|r| src(*r as f64)).collect();
+        let label = format!(
+            "clocked={clocked} victim_rate={victim_rate} probe={probe} rate_quantum={rate_quantum} \
+             idle_victim={idle_victim} topup={topup} min_reduction={min_reduction:?} divergence={divergence} burst={burst}"
+        );
+        let mut s = Scheduler::new(size, sources, &vec![1; n])
+            .with_stall_timeout(5.0)
+            .with_divergence(divergence)
+            .with_steal_quantum(if rate_quantum { StealQuantum::Rate } else { StealQuantum::SHIPPED })
+            .with_min_reduction(min_reduction)
+            .with_topup(topup)
+            .with_clocked_rates(clocked)
+            .with_low_victim_rate(victim_rate == 1)
+            .with_recent_victim_rate(victim_rate == 2)
+            .with_sure_victim_rate(victim_rate == 3)
+            .with_idle_probe(probe >= 1)
+            .with_blind_probe(probe == 2)
+            .with_idle_latest(idle_victim == 1)
+            .with_idle_equal(idle_victim == 2)
+            .with_idle_share(idle_victim == 3);
+        let dt = 0.02;
+        let (mut now, mut steps) = (0.0f64, 0u32);
+        let mut credit = vec![0u64; n];
+        while !s.is_complete() && steps < 400_000 {
+            s.tick(now);
+            for (j, r) in rates.iter().enumerate() {
+                let slow = j == 0
+                    && steps >= change_at
+                    && (recover_after == 0 || steps < change_at + recover_after);
+                let r = if slow { r / slow_by } else { *r };
+                credit[j] += (r as f64 * dt) as u64;
+                if credit[j] >= burst {
+                    s.on_bytes(j, credit[j], now, dt);
+                    credit[j] = 0;
+                }
+            }
+            prop_assert!(s.coverage_holds(), "{} coverage broke at t={}", label, now);
+            prop_assert!(s.liveness_holds(), "{} livelocked at t={}", label, now);
+            now += dt;
+            steps += 1;
+        }
+        prop_assert!(s.is_complete(), "{} stopped at {} of {}", label, s.bytes_held(), size);
+        let st = s.stats;
+        prop_assert!(st.repairs >= st.idle_steals, "{}", label);
+        if !topup {
+            prop_assert_eq!(st.topups + st.rebinds, 0, "{}", label);
+        }
+        if probe == 0 {
+            prop_assert_eq!(st.probes, 0, "{}", label);
+        }
+    }
+}
+
 /// Verify invariants when all connections stall:
 /// `coverage_holds` stays true and `liveness_holds` stays true.
 /// The higher-level transport loop enforces wall-clock timeouts when no sources make progress.
@@ -270,4 +424,78 @@ fn buffered_reads_do_not_inflate_the_rate_estimate() {
         "a healthy steady link must not be graded {:?}",
         s.conn_health(0)
     );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// sched13: with early issue (always, and gated), two connections per
+    /// source that share the source's rate, a rate collapse on one source and
+    /// its recovery: both invariants hold at every tick, the transfer finishes,
+    /// and no source has more than two requests running.
+    #[test]
+    fn early_issue_keeps_both_invariants(
+        size in 8_000_000u64..64_000_000,
+        rates in prop::collection::vec(100_000u64..2_000_000, 2..5),
+        change_at in 10u32..200,
+        slow_by in prop_oneof![4u64..60, Just(5_000u64)],
+        recover_after in prop::sample::select(vec![0u32, 150, 600]),
+        burst in prop::sample::select(vec![1u64, 16_384, 65_536]),
+        mode in 1u8..4,
+        victim_rate in 0usize..4,
+        probe in 0usize..3,
+        delta in prop::sample::select(vec![0.05f64, 0.2]),
+    ) {
+        let n = rates.len();
+        let sources: Vec<Source> = rates
+            .iter()
+            .map(|r| Source { gamma_est: *r as f64, delta_est: delta, ..Default::default() })
+            .collect();
+        let label = format!("mode={mode} victim_rate={victim_rate} probe={probe} burst={burst} delta={delta}");
+        let mut s = Scheduler::new(size, sources, &vec![2; n])
+            .with_stall_timeout(5.0)
+            .with_divergence(false)
+            .with_steal_quantum(StealQuantum::Rate)
+            .with_clocked_rates(true)
+            .with_low_victim_rate(victim_rate == 1)
+            .with_recent_victim_rate(victim_rate == 2)
+            .with_sure_victim_rate(victim_rate == 3)
+            .with_idle_probe(probe >= 1)
+            .with_blind_probe(probe == 2)
+            .with_idle_equal(true)
+            .with_idle_share(true)
+            .with_early_issue(mode);
+        let dt = 0.02;
+        let (mut now, mut steps) = (0.0f64, 0u32);
+        let mut credit = vec![0u64; 2 * n];
+        while !s.is_complete() && steps < 400_000 {
+            s.tick(now);
+            for (i, r) in rates.iter().enumerate() {
+                let slow = i == 0
+                    && steps >= change_at
+                    && (recover_after == 0 || steps < change_at + recover_after);
+                let r = if slow { r / slow_by } else { *r };
+                let running: Vec<usize> = (2 * i..2 * i + 2)
+                    .filter(|&c| s.conn_range(c).is_some_and(|(_, pos, hi)| pos < hi))
+                    .collect();
+                for &c in &running {
+                    credit[c] += (r as f64 * dt / running.len() as f64) as u64;
+                    if credit[c] >= burst {
+                        s.on_bytes(c, credit[c], now, dt);
+                        credit[c] = 0;
+                    }
+                }
+            }
+            prop_assert!(s.coverage_holds(), "{} coverage broke at t={}", label, now);
+            prop_assert!(s.liveness_holds(), "{} livelocked at t={}", label, now);
+            now += dt;
+            steps += 1;
+        }
+        prop_assert!(s.is_complete(), "{} stopped at {} of {}", label, s.bytes_held(), size);
+        let st = s.stats;
+        prop_assert!(st.idle_steals >= st.early_issues, "{}", label);
+        if mode == 1 {
+            prop_assert_eq!(st.early_waits, 0, "{}", label);
+        }
+    }
 }

@@ -36,6 +36,8 @@ pub struct FtpControl {
     pub no_rest: Arc<Mutex<bool>>,
     /// Refuse `SIZE`, which RFC 959 does not define (it is an RFC 3659 extension).
     pub no_size: Arc<Mutex<bool>>,
+    /// Answer as if nothing exists at the path.
+    pub missing: Arc<Mutex<bool>>,
     /// Send fewer bytes than asked and close, to prove a short transfer is not success.
     pub truncate_after: Arc<Mutex<Option<u64>>>,
     /// Greet with a multi-line banner, the form that breaks naive reply parsers.
@@ -53,6 +55,7 @@ impl Default for FtpControl {
             require: Arc::new(Mutex::new(None)),
             no_rest: Arc::new(Mutex::new(false)),
             no_size: Arc::new(Mutex::new(false)),
+            missing: Arc::new(Mutex::new(false)),
             truncate_after: Arc::new(Mutex::new(None)),
             multiline_banner: Arc::new(Mutex::new(false)),
             commands: Arc::new(Mutex::new(Vec::new())),
@@ -185,6 +188,8 @@ impl FtpOriginSet {
                         "SIZE" => {
                             if *self.ctl.no_size.lock().unwrap() {
                                 "502 SIZE not implemented.\r\n".into()
+                            } else if *self.ctl.missing.lock().unwrap() {
+                                "550 No such file.\r\n".into()
                             } else {
                                 format!("213 {}\r\n", self.size)
                             }

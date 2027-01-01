@@ -439,10 +439,8 @@ async fn the_observer_sees_the_final_byte_count() {
 ///
 /// Regression test: `Pace::shared` collapsed a limiter that was unlimited at the
 /// moment the transfer started, so the pace held nothing and every later
-/// `set_rate` wrote to a bucket no read would ever consult again. In the GUI
-/// that is exactly the "Use Speed Limiter" checkbox on a download already
-/// running: the dialog showed 100 KB/sec next to a transfer still moving at
-/// 8.9 MB/sec. The engine-wide FFI setter had the same hole.
+/// `set_rate` wrote to a bucket no read would ever consult again,
+/// which is what `hydra_engine_set_max_bytes_per_second` does to a running job.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cap_applied_mid_transfer_shapes_the_rest() {
     use hya_net::polite::{Pace, RateLimiter};

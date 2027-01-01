@@ -19,10 +19,13 @@ use tokio::sync::mpsc;
 /// Ceiling on the upward-probe backoff multiplier.
 ///
 /// Bounded so a transfer long enough to accumulate refusals never stops looking
-/// entirely: at the 10 s floor on `probe_interval` this caps the wait at ~5 min,
+/// entirely: at the 5 s floor on `probe_interval` this caps the wait at ~5 min,
 /// which is rare enough to be free and short enough that a limit lifted mid
 /// transfer is still noticed.
-const MAX_PROBE_BACKOFF: f64 = 32.0;
+const MAX_PROBE_BACKOFF: f64 = 64.0;
+
+/// Shortest stretch over which a served concurrency counts as evidence.
+const MIN_PEAK_WINDOW_S: f64 = 10.0;
 
 pub async fn run_transfer<C: Connector>(
     connector: Arc<C>,
@@ -176,7 +179,7 @@ pub async fn run_transfer_into<C: Connector>(
 
 /// As [`run_transfer_into`], with an external stop signal.
 ///
-/// This is the GUI's Pause/Cancel: setting `cancel` makes the loop abort every
+/// This is how a job is paused or cancelled: setting `cancel` makes the loop abort every
 /// in-flight fetch and return `ErrorKind::Interrupted` at the next tick, so the
 /// caller gets the socket teardown the scheduler's own `Action::Cancel` path
 /// performs — not detached tasks streaming on. Bytes already written through
@@ -425,7 +428,8 @@ pub async fn run_transfer_with_reserves<C: Connector>(
     // A refusal-free stretch this long, with bytes actually arriving, earns one
     // connection back. Without it the first burst caps the transfer permanently,
     // including for the far more common case of a limit that is momentary.
-    let probe_interval = (20.0 * sched.worst_delta().max(0.25)).clamp(10.0, 60.0);
+    let probe_interval = (20.0 * sched.worst_delta().max(0.25)).clamp(5.0, 60.0);
+    let peak_window = probe_interval.max(MIN_PEAK_WINDOW_S);
     // Multiplier on that interval, doubled every time a probe is refused and halved
     // every time one survives.
     //
@@ -437,6 +441,11 @@ pub async fn run_transfer_with_reserves<C: Connector>(
     // Backing off converges on leaving a real limit alone without giving up on a
     // momentary one, which is the same argument the ceiling itself is built on.
     let mut probe_backoff = 1.0f64;
+    // Whether the ceiling was raised since the last reduction. Only a refusal
+    // that answers such a probe costs patience: charging the opening burst, one
+    // doubling per refused request, left a transfer that had been granted one
+    // connection of two without a second one for minutes.
+    let mut probed = false;
     let mut next_probe_at = f64::INFINITY;
     // Most connections seen streaming AT ONCE, over a recent stretch. This is the
     // floor the ceiling may not fall below.
@@ -459,7 +468,7 @@ pub async fn run_transfer_with_reserves<C: Connector>(
     // high-water mark would never allow.
     let mut served_peak_cur = 0usize;
     let mut served_peak_prev = 0usize;
-    let mut served_peak_rotate_at = probe_interval;
+    let mut served_peak_rotate_at = peak_window;
     // Bytes held when the last refusal landed. The probe is earned by PROGRESS,
     // not by the clock: widening a transfer that is not moving adds requests to a
     // source that is already failing to serve the ones it has.
@@ -590,6 +599,7 @@ pub async fn run_transfer_with_reserves<C: Connector>(
     // Reported through the same channel as everything else measurable about a
     // transfer: a reuse rate that is claimed rather than counted is not a
     // measurement. `HYDRA_POOL_STATS=1` prints it after the transfer.
+    let telemetry = connector.telemetry();
     let report_pool = std::env::var_os("HYDRA_POOL_STATS").is_some();
     let trace_errors = std::env::var_os("HYDRA_TRACE_ERRORS").is_some();
     let trace_repair = std::env::var_os("HYDRA_TRACE_REPAIR").is_some();
@@ -713,6 +723,12 @@ pub async fn run_transfer_with_reserves<C: Connector>(
             if gen_of.get(&conn) != Some(&g) {
                 continue;
             }
+            // A fetch reports its bytes before its outcome, so they are all here
+            // by now. Crediting them first is what keeps a range that ended
+            // early from being asked for again from an offset already written.
+            while let Ok(a) = rx.try_recv() {
+                sched.on_bytes_at(a.conn, a.off, a.bytes, a.at, a.dt);
+            }
             gen_of.remove(&conn);
             inflight.remove(&conn);
             bounds.remove(&conn);
@@ -728,6 +744,17 @@ pub async fn run_transfer_with_reserves<C: Connector>(
             let now = t0.elapsed().as_secs_f64();
             if trace_errors {
                 eprintln!("[trace] t={now:.2} conn {conn}: {} — {e}", e.kind());
+            }
+            let fault = crate::RangeFault::of(&e);
+            // A server that answers in smaller pieces than it was asked for is
+            // working: the rest of the range goes back at once, and nothing is
+            // held against the source.
+            if matches!(fault, Some(crate::RangeFault::Short { got, .. }) if got > 0) {
+                if let Some(f) = src_fail.get_mut(sched.conn_source(conn)) {
+                    *f = 0;
+                }
+                sched.on_conn_error(conn, now, 0.0);
+                continue;
             }
             fail_streak = fail_streak.saturating_add(1);
             let failed_src = sched.conn_source(conn);
@@ -850,7 +877,14 @@ pub async fn run_transfer_with_reserves<C: Connector>(
                         // round judge the new cap on the new cap's evidence.
                         served_peak_cur = streaming;
                         served_peak_prev = 0;
-                        served_peak_rotate_at = now + probe_interval;
+                        served_peak_rotate_at = now + peak_window;
+                        // A ceiling refused once is likely to be refused again:
+                        // doubling the wait converges on leaving a real limit
+                        // alone while still recovering from a momentary one.
+                        if std::mem::take(&mut probed) {
+                            probe_backoff = (probe_backoff * 2.0).min(MAX_PROBE_BACKOFF);
+                        }
+                        next_probe_at = now + probe_interval * probe_backoff;
                         if trace_errors {
                             eprintln!(
                                 "[trace] t={now:.2} throttled: {streaming} delivering, \
@@ -881,14 +915,6 @@ pub async fn run_transfer_with_reserves<C: Connector>(
                     if let Some(r) = ramp.as_mut() {
                         r.clamp_max(throttle_cap);
                     }
-                    // Back off the upward probe as well. A ceiling that has been
-                    // refused once is likely to be refused again, and probing it on
-                    // a fixed interval spends one wasted request — a handshake, a
-                    // refusal, and a re-halved ceiling — every interval for the whole
-                    // transfer. Doubling the wait converges on leaving a real limit
-                    // alone while still recovering from a momentary one.
-                    probe_backoff = (probe_backoff * 2.0).min(MAX_PROBE_BACKOFF);
-                    next_probe_at = now + probe_interval * probe_backoff;
                     probe_held_mark = sched.bytes_held();
                 }
                 _ => sched.on_conn_error(conn, now, cool),
@@ -903,6 +929,25 @@ pub async fn run_transfer_with_reserves<C: Connector>(
                 // The streaks describe the source that just left. Carrying them
                 // onto its replacement would abort the transfer on the new
                 // mirror's first hiccup.
+                fail_streak = 0;
+                hard_streak = 0;
+                last_error = Some(e);
+                continue;
+            }
+            // No reserve to put in its place, but other sources are delivering: a
+            // source that will answer every range the same way is one the
+            // transfer finishes without.
+            if src_fail.get(failed_src).copied().unwrap_or(0) >= SOURCE_FAILS_BEFORE_SUBSTITUTION
+                && fault.is_some_and(crate::RangeFault::condemns_source)
+                && sched.live_sources() > 1
+            {
+                for j in sched.retire_source(failed_src) {
+                    if let Some(h) = inflight.remove(&j) {
+                        h.abort();
+                    }
+                    bounds.remove(&j);
+                    gen_of.remove(&j);
+                }
                 fail_streak = 0;
                 hard_streak = 0;
                 last_error = Some(e);
@@ -940,6 +985,7 @@ pub async fn run_transfer_with_reserves<C: Connector>(
             let now = t0.elapsed().as_secs_f64();
             if now >= next_probe_at && sched.bytes_held() > probe_held_mark {
                 throttle_cap += 1;
+                probed = true;
                 // The probe that just went unrefused earns back half the patience
                 // the last refusal cost, so a limit that has genuinely lifted is
                 // climbed out of at something close to the base interval rather
@@ -1013,7 +1059,7 @@ pub async fn run_transfer_with_reserves<C: Connector>(
         if now_tick >= served_peak_rotate_at {
             served_peak_prev = served_peak_cur;
             served_peak_cur = live;
-            served_peak_rotate_at = now_tick + probe_interval;
+            served_peak_rotate_at = now_tick + peak_window;
         }
 
         // Feed the ramp the AGGREGATE delivery.
@@ -1221,7 +1267,7 @@ pub async fn run_transfer_with_reserves<C: Connector>(
                     // the old cap says nothing about the new one.
                     served_peak_cur = live_now;
                     served_peak_prev = 0;
-                    served_peak_rotate_at = now + probe_interval;
+                    served_peak_rotate_at = now + peak_window;
                     if sched.active_limit() > throttle_cap {
                         sched.set_active_limit(throttle_cap);
                     }
@@ -1285,6 +1331,9 @@ pub async fn run_transfer_with_reserves<C: Connector>(
                         h.abort(); // supersede: never two live responses per conn
                     }
                     let t = targets[owner[conn]].clone();
+                    if let Some(tel) = &telemetry {
+                        tel.record_get_issued(&t);
+                    }
                     let (sk, txc, cc) = (sink.clone(), tx.clone(), connector.clone());
                     // Every connection shares ONE limiter, so the cap applies to the
                     // aggregate. Cloning a `Pace` clones the `Arc`, not the bucket.
@@ -1383,17 +1432,6 @@ pub async fn run_transfer_with_reserves<C: Connector>(
                      every source stalled or unreachable{cause}",
                     held_now, size
                 ),
-            ));
-        }
-
-        // Wall-clock ceiling scaled to the object: a fixed 120 s aborts a large
-        // download on a slow link, which is a bug rather than a safety net. The
-        // floor keeps small transfers from hanging indefinitely.
-        let budget = (size as f64 / 32_768.0).clamp(120.0, 7200.0);
-        if t0.elapsed().as_secs_f64() > budget {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("transfer exceeded {budget:.0}s budget"),
             ));
         }
     }

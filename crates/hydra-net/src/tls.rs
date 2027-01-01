@@ -243,6 +243,18 @@ impl Aia {
     }
 }
 
+fn aia_verifier(roots: rustls::RootCertStore) -> io::Result<(Arc<AiaVerifier>, Arc<Aia>)> {
+    let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+        .build()
+        .map_err(|e| io::Error::other(format!("tls config: {e}")))?;
+    let aia = Arc::new(Aia::default());
+    let verifier = Arc::new(AiaVerifier {
+        inner,
+        aia: aia.clone(),
+    });
+    Ok((verifier, aia))
+}
+
 /// The bundled-roots verifier, with the [`Aia`] intermediates offered
 /// alongside whatever the server sent.
 #[derive(Debug)]
@@ -433,18 +445,24 @@ type DnsCache =
 
 static DNS_CACHE: std::sync::OnceLock<DnsCache> = std::sync::OnceLock::new();
 
-/// Resolve `host:port`, consulting the process-wide cache first.
-async fn resolve_cached(host: &str, port: u16) -> io::Result<Vec<std::net::SocketAddr>> {
+/// Resolve `host:port`, consulting the process-wide cache first. The duration is
+/// the resolver's time, `None` when the cache answered.
+async fn resolve_cached(
+    host: &str,
+    port: u16,
+) -> io::Result<(Vec<std::net::SocketAddr>, Option<std::time::Duration>)> {
     let key = (host.to_ascii_lowercase(), port);
     let cache = DNS_CACHE.get_or_init(Default::default);
     if let Ok(g) = cache.lock() {
         if let Some(hit) = g.get(&key) {
-            return Ok(hit.clone());
+            return Ok((hit.clone(), None));
         }
     }
+    let started = std::time::Instant::now();
     // A literal address needs no resolver at all, and this is the common case for the
     // in-process test origins as well as for `--resolve`-style pinning.
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    let looked_up = started.elapsed();
     if addrs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
@@ -454,11 +472,41 @@ async fn resolve_cached(host: &str, port: u16) -> io::Result<Vec<std::net::Socke
     if let Ok(mut g) = cache.lock() {
         g.insert(key, addrs.clone());
     }
-    Ok(addrs)
+    Ok((addrs, Some(looked_up)))
 }
 
 pub async fn connect_family(host: &str, port: u16, family: IpFamily) -> io::Result<TcpStream> {
-    let resolved = resolve_cached(host, port).await?;
+    connect_family_timed(host, port, family)
+        .await
+        .map(|dialled| dialled.stream)
+}
+
+/// A TCP stream and what reaching it cost.
+pub struct Dialled {
+    pub stream: TcpStream,
+    /// The resolver's time, or `None` when the cache answered.
+    pub dns: Option<std::time::Duration>,
+    /// Time in `connect(2)`, failed candidates included.
+    pub tcp: std::time::Duration,
+}
+
+/// [`connect_family`] that also reports how long the lookup and the connect took.
+pub async fn connect_family_timed(host: &str, port: u16, family: IpFamily) -> io::Result<Dialled> {
+    let (resolved, dns) = resolve_cached(host, port).await?;
+    let connecting = std::time::Instant::now();
+    let stream = walk_candidates(host, family, resolved).await?;
+    Ok(Dialled {
+        stream,
+        dns,
+        tcp: connecting.elapsed(),
+    })
+}
+
+async fn walk_candidates(
+    host: &str,
+    family: IpFamily,
+    resolved: Vec<std::net::SocketAddr>,
+) -> io::Result<TcpStream> {
     if family == IpFamily::Any {
         // Same candidate-walking behaviour as `TcpStream::connect((host, port))`, but
         // over the cached list so the resolver is consulted once per host rather than
@@ -505,6 +553,22 @@ pub async fn connect_family(host: &str, port: u16, family: IpFamily) -> io::Resu
     }))
 }
 
+/// TLS choices beyond the verifying default.
+#[derive(Default)]
+pub struct TlsSettings {
+    pub insecure: bool,
+    /// Trust these certificates instead of the bundled roots.
+    pub roots: Option<Vec<rustls_pki_types::CertificateDer<'static>>>,
+    /// Client certificate chain and its private key.
+    pub identity: Option<(
+        Vec<rustls_pki_types::CertificateDer<'static>>,
+        rustls_pki_types::PrivateKeyDer<'static>,
+    )>,
+    /// Protocol versions to offer; empty means the defaults.
+    pub versions: Vec<&'static rustls::SupportedProtocolVersion>,
+    pub no_alpn: bool,
+}
+
 /// Connector that speaks plaintext or TLS depending on the target.
 #[derive(Clone)]
 pub struct TlsCapableConnector {
@@ -523,6 +587,8 @@ pub struct TlsCapableConnector {
     pool: crate::pool::SharedPool<MaybeTls>,
     /// Shared with the verifier; `None` when nothing is verified.
     aia: Option<Arc<Aia>>,
+    /// Where connection setup is timed, when a caller wants it.
+    telemetry: Option<Arc<crate::telemetry::Telemetry>>,
 }
 
 impl TlsCapableConnector {
@@ -539,21 +605,55 @@ impl TlsCapableConnector {
     }
 
     fn verifying(roots: rustls::RootCertStore) -> io::Result<Self> {
-        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
-            .build()
-            .map_err(|e| io::Error::other(format!("tls config: {e}")))?;
-        let aia = Arc::new(Aia::default());
+        let (verifier, aia) = aia_verifier(roots)?;
         let config = ClientConfig::builder()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AiaVerifier {
-                inner,
-                aia: aia.clone(),
-            }))
+            .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
         Ok(Self {
             aia: Some(aia),
             ..Self::finish(config)
         })
+    }
+
+    /// A client built from explicit [`TlsSettings`].
+    pub fn with_settings(settings: TlsSettings) -> io::Result<Self> {
+        let bad = |e: rustls::Error| io::Error::other(format!("tls config: {e}"));
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = ClientConfig::builder_with_provider(provider.clone());
+        let builder = if settings.versions.is_empty() {
+            builder.with_safe_default_protocol_versions()
+        } else {
+            builder.with_protocol_versions(&settings.versions)
+        }
+        .map_err(bad)?;
+        let (verifier, aia): (Arc<dyn rustls::client::danger::ServerCertVerifier>, _) =
+            if settings.insecure {
+                (Arc::new(AcceptAnyCert(provider)), None)
+            } else {
+                let mut roots = rustls::RootCertStore::empty();
+                match settings.roots {
+                    Some(certs) => {
+                        roots.add_parsable_certificates(certs);
+                    }
+                    None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+                }
+                let (verifier, aia) = aia_verifier(roots)?;
+                (verifier, Some(aia))
+            };
+        let builder = builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier);
+        let config = match settings.identity {
+            Some((chain, key)) => builder.with_client_auth_cert(chain, key).map_err(bad)?,
+            None => builder.with_no_client_auth(),
+        };
+        let mut made = Self::finish(config);
+        if settings.no_alpn {
+            Arc::make_mut(&mut made.config).alpn_protocols.clear();
+        }
+        made.aia = aia;
+        Ok(made)
     }
 
     /// The tail every constructor shares: session resumption, because a
@@ -570,7 +670,15 @@ impl TlsCapableConnector {
             family: IpFamily::Any,
             pool: std::sync::Arc::new(crate::pool::ConnPool::new()),
             aia: None,
+            telemetry: None,
         }
+    }
+
+    /// Report every connection's name lookup, connect, proxy hop and TLS handshake,
+    /// and the transfer's bytes read, to `telemetry`.
+    pub fn with_telemetry(mut self, telemetry: Arc<crate::telemetry::Telemetry>) -> Self {
+        self.telemetry = Some(telemetry);
+        self
     }
 
     /// Route every connection through a SOCKS proxy.
@@ -628,74 +736,106 @@ impl Connector for TlsCapableConnector {
         Some(self.pool.clone())
     }
 
+    fn telemetry(&self) -> Option<Arc<crate::telemetry::Telemetry>> {
+        self.telemetry.clone()
+    }
+
     fn connect<'a>(
         &'a self,
         t: &'a Target,
     ) -> Pin<Box<dyn Future<Output = io::Result<Self::Stream>> + Send + 'a>> {
-        Box::pin(async move {
-            let tcp = self.dial(t).await?;
-            if !t.tls {
-                return Ok(MaybeTls::Plain(tcp));
-            }
-            // SNI must be the ORIGIN name, not the socket peer: when routing
-            // through a proxy the socket connects to the proxy but the certificate
-            // being validated belongs to the origin.
-            let sni_host = t.tls_server_name();
-            let server_name = ServerName::try_from(sni_host.to_string()).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("bad TLS name: {sni_host}"),
-                )
-            })?;
-            let mut handshake = RustlsConnector::from(self.config.clone())
-                .connect(server_name.clone(), tcp)
-                .await;
-            // A chain that stops short of its root is completed from the URL
-            // its top certificate names, one level per pass, then asked again.
-            for _ in 0..AIA_MAX_DEPTH {
-                if handshake.is_ok() {
-                    break;
-                }
-                let Some(url) = self.aia.as_ref().and_then(|a| a.take_wanted(sni_host)) else {
-                    break;
-                };
-                if !self.fetch_issuer(t, &url).await {
-                    break;
-                }
-                let tcp = self.dial(t).await?;
-                handshake = RustlsConnector::from(self.config.clone())
-                    .connect(server_name.clone(), tcp)
-                    .await;
-            }
-            Ok(MaybeTls::Tls(Box::new(handshake?)))
-        })
+        Box::pin(self.connect_over(t, || self.dial(t)))
     }
 }
 
 impl TlsCapableConnector {
+    /// [`Connector::connect`] over sockets the caller opens: `dial` returns a
+    /// stream already joined to the origin, tunnels included. It is called
+    /// again when a certificate chain has to be completed and re-verified.
+    pub async fn connect_over<F, Fut>(&self, t: &Target, dial: F) -> io::Result<MaybeTls>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = io::Result<TcpStream>>,
+    {
+        let tcp = dial().await?;
+        if !t.tls {
+            return Ok(MaybeTls::Plain(tcp));
+        }
+        // SNI must be the ORIGIN name, not the socket peer: when routing
+        // through a proxy the socket connects to the proxy but the certificate
+        // being validated belongs to the origin.
+        let sni_host = t.tls_server_name();
+        let server_name = ServerName::try_from(sni_host.to_string()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("bad TLS name: {sni_host}"),
+            )
+        })?;
+        use crate::telemetry::Phase;
+        let started = std::time::Instant::now();
+        let mut handshake = RustlsConnector::from(self.config.clone())
+            .connect(server_name.clone(), tcp)
+            .await;
+        // A chain that stops short of its root is completed from the URL
+        // its top certificate names, one level per pass, then asked again.
+        for _ in 0..AIA_MAX_DEPTH {
+            if handshake.is_ok() {
+                break;
+            }
+            let Some(url) = self.aia.as_ref().and_then(|a| a.take_wanted(sni_host)) else {
+                break;
+            };
+            if !self.fetch_issuer(t, &url).await {
+                break;
+            }
+            let tcp = dial().await?;
+            handshake = RustlsConnector::from(self.config.clone())
+                .connect(server_name.clone(), tcp)
+                .await;
+        }
+        let stream = handshake?;
+        if let Some(tel) = &self.telemetry {
+            tel.record(t, Phase::Tls, started.elapsed());
+        }
+        Ok(MaybeTls::Tls(Box::new(stream)))
+    }
+
     /// The TCP leg to `t`: direct, through SOCKS, or through an HTTP proxy's
     /// CONNECT tunnel when `t` is TLS.
     async fn dial(&self, t: &Target) -> io::Result<TcpStream> {
+        use crate::telemetry::Phase;
         let socks = &self.proxy;
         // With a SOCKS proxy the TCP connection goes to the PROXY, and the
         // handshake asks it to reach the origin. The origin name is sent as a
         // name, not an address, so the proxy resolves it — which is the whole
         // point when local DNS cannot.
-        let mut tcp = if socks.kind.is_socks() {
-            // The family restriction applies to the hop this process actually
-            // opens, which is the one to the PROXY. Beyond it the proxy
-            // resolves the origin itself and this client has no say — saying
-            // otherwise would be a promise we cannot keep.
-            let mut sock = connect_family(&socks.host, socks.port, self.family).await?;
-            let _ = sock.set_nodelay(true);
-            let (dst_host, dst_port) = t.origin_endpoint();
-            crate::socks::handshake(&mut sock, socks, &dst_host, dst_port).await?;
-            sock
+        // The family restriction applies to the hop this process actually opens,
+        // which is the one to the PROXY. Beyond it the proxy resolves the origin
+        // itself and this client has no say.
+        let (host, port) = if socks.kind.is_socks() {
+            (socks.host.as_str(), socks.port)
         } else {
-            let sock = connect_family(&t.host, t.port, self.family).await?;
-            let _ = sock.set_nodelay(true);
-            sock
+            (t.host.as_str(), t.port)
         };
+        let dialled = connect_family_timed(host, port, self.family).await?;
+        let tel = self.telemetry.as_deref();
+        if let Some(tel) = tel {
+            match dialled.dns {
+                Some(took) => tel.record(t, Phase::Dns, took),
+                None => tel.record_dns_cache_hit(t),
+            }
+            tel.record(t, Phase::Connect, dialled.tcp);
+        }
+        let mut tcp = dialled.stream;
+        let _ = tcp.set_nodelay(true);
+        let hop = std::time::Instant::now();
+        if socks.kind.is_socks() {
+            let (dst_host, dst_port) = t.origin_endpoint();
+            crate::socks::handshake(&mut tcp, socks, &dst_host, dst_port).await?;
+            if let Some(tel) = tel {
+                tel.record(t, Phase::Proxy, hop.elapsed());
+            }
+        }
         // Through a proxy, TLS needs a CONNECT tunnel first: absolute-form
         // requests only work in cleartext, because the proxy has to read the
         // request line, and it cannot read an encrypted one.
@@ -704,6 +844,9 @@ impl TlsCapableConnector {
         // origin as a bogus request.
         if t.tls && t.origin.is_some() && !socks.kind.is_socks() {
             connect_tunnel(&mut tcp, t.proxy_authority(), t.proxy_authorization()).await?;
+            if let Some(tel) = tel {
+                tel.record(t, Phase::Proxy, hop.elapsed());
+            }
         }
         Ok(tcp)
     }
@@ -995,6 +1138,71 @@ mod tests {
             1,
             "the intermediate is fetched once and then reused"
         );
+    }
+
+    #[tokio::test]
+    async fn settings_decide_whom_the_client_trusts() {
+        let (issuer_port, body, _) = issuer_server().await;
+        let chain = chain(&format!("http://127.0.0.1:{issuer_port}/int.der"));
+        *body.lock().unwrap() = chain.intermediate.clone();
+        let t = Target::direct_tls("localhost", leaf_only_origin(&chain).await, "/");
+        let fetch = |settings: TlsSettings| {
+            let t = t.clone();
+            async move {
+                let c = TlsCapableConnector::with_settings(settings).unwrap();
+                crate::http::fetch_small(&c, &t, 64).await
+            }
+        };
+
+        assert!(fetch(TlsSettings::default()).await.is_err());
+        let own_root = TlsSettings {
+            roots: Some(vec![chain.root.clone()]),
+            versions: vec![&rustls::version::TLS12],
+            no_alpn: true,
+            ..Default::default()
+        };
+        assert_eq!(fetch(own_root).await.unwrap(), b"ok");
+        let insecure = TlsSettings {
+            insecure: true,
+            ..Default::default()
+        };
+        assert_eq!(fetch(insecure).await.unwrap(), b"ok");
+    }
+
+    #[test]
+    fn a_client_key_that_does_not_fit_its_certificate_is_refused() {
+        let chain = chain("http://unused.example/");
+        let identity = |key: &rustls_pki_types::PrivateKeyDer<'static>| TlsSettings {
+            identity: Some((vec![chain.leaf.clone()], key.clone_key())),
+            ..Default::default()
+        };
+        assert!(TlsCapableConnector::with_settings(identity(&chain.leaf_key)).is_ok());
+        let other = self::chain("http://unused.example/").leaf_key;
+        assert!(TlsCapableConnector::with_settings(identity(&other)).is_err());
+    }
+
+    #[tokio::test]
+    async fn connect_over_dials_again_after_completing_a_chain() {
+        let (issuer_port, body, _) = issuer_server().await;
+        let chain = chain(&format!("http://127.0.0.1:{issuer_port}/int.der"));
+        *body.lock().unwrap() = chain.intermediate.clone();
+        let port = leaf_only_origin(&chain).await;
+        let connector = trusting(&chain.root);
+        let dials = std::sync::atomic::AtomicUsize::new(0);
+        let dial = || {
+            dials.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            TcpStream::connect(("127.0.0.1", port))
+        };
+
+        let t = Target::direct_tls("localhost", port, "/");
+        let tls = connector.connect_over(&t, dial).await.unwrap();
+        assert!(matches!(tls, MaybeTls::Tls(_)));
+        assert_eq!(dials.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        let plain = Target::direct("localhost", port, "/");
+        let tcp = connector.connect_over(&plain, dial).await.unwrap();
+        assert!(matches!(tcp, MaybeTls::Plain(_)));
+        assert_eq!(dials.load(std::sync::atomic::Ordering::Relaxed), 3);
     }
 
     #[tokio::test]

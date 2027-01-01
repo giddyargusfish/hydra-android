@@ -4,7 +4,7 @@ Range transport driving the [`hya-core`](https://crates.io/crates/hya-core)
 scheduler: HTTP/1.1 and FTP over `tokio`, TLS via `rustls`, proxy support,
 positioned writes, and chunk-level integrity.
 
-[HYDRA](https://github.com/ja7ad/hydra) splits a multi-source downloader along
+[HYDRA](https://github.com/Sensifai-BV/hydra) splits a multi-source downloader along
 one seam: `hya-core` is an I/O-free state machine that decides which connection
 fetches which byte range; **this crate contains all the syscalls**. It is
 deliberately minimal — a hand-rolled HTTP/1.1 client over `tokio::net::TcpStream`
@@ -97,15 +97,15 @@ differential tests against scalar references.
 
 The libraries are deliberately permissive so they remain usable as dependencies;
 only the assembled tool is copyleft. See
-[LICENSING.md](https://github.com/ja7ad/hydra/blob/main/LICENSING.md) for the
+[LICENSING.md](https://github.com/Sensifai-BV/hydra/blob/main/LICENSING.md) for the
 reasoning.
 
 ## License
 
 Licensed under either of
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](https://github.com/ja7ad/hydra/blob/main/LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](https://github.com/ja7ad/hydra/blob/main/LICENSE-MIT))
+- Apache License, Version 2.0 ([LICENSE-APACHE](https://github.com/Sensifai-BV/hydra/blob/main/LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](https://github.com/Sensifai-BV/hydra/blob/main/LICENSE-MIT))
 
 at your option.
 

@@ -51,6 +51,64 @@ impl Redirect {
 }
 
 /// Probe a target: `Content-Length`, `Accept-Ranges`, validator.
+/// A range response that says something about the source or the object, rather
+/// than about the request that failed.
+///
+/// Carried inside the [`io::Error`], so a caller can tell a source it should
+/// stop asking from a request worth repeating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeFault {
+    /// The response was complete but covered less than was asked for, which
+    /// RFC 9110 §15.3.7 allows. What arrived is good; the rest is still owed.
+    Short { got: u64, asked: u64 },
+    /// A `200` to a request from the middle of the object.
+    Ignored { from: u64 },
+    /// The object is not the one that was probed: another strong `ETag`, or
+    /// another length.
+    ObjectChanged,
+}
+
+impl std::fmt::Display for RangeFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RangeFault::Short { got, asked } => {
+                write!(f, "the server sent {got} of the {asked} bytes asked for")
+            }
+            RangeFault::Ignored { from } => write!(
+                f,
+                "server ignored Range and sent 200 for a request from offset {from}"
+            ),
+            RangeFault::ObjectChanged => {
+                f.write_str("the object changed on the server during the transfer")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RangeFault {}
+
+impl RangeFault {
+    /// The fault this error carries, if it is one.
+    pub fn of(e: &io::Error) -> Option<RangeFault> {
+        e.get_ref()?.downcast_ref::<RangeFault>().copied()
+    }
+
+    /// Whether asking the same source for another range is pointless.
+    pub fn condemns_source(self) -> bool {
+        !matches!(self, RangeFault::Short { .. })
+    }
+}
+
+impl From<RangeFault> for io::Error {
+    fn from(fault: RangeFault) -> io::Error {
+        let kind = match fault {
+            RangeFault::Short { .. } => io::ErrorKind::UnexpectedEof,
+            _ => io::ErrorKind::InvalidData,
+        };
+        io::Error::new(kind, fault)
+    }
+}
+
 /// What a HEAD request reveals about an object.
 #[derive(Clone, Debug, Default)]
 pub struct Probe {
@@ -835,6 +893,7 @@ pub async fn fetch_streaming_observed<C: Connector>(
                     need_size = false;
                     continue;
                 }
+                chunk_line_fits(pending.len())?;
             } else if !pending.is_empty() {
                 let take = (remaining as usize).min(pending.len());
                 w.write_all(&pending[..take]).await?;
@@ -1005,6 +1064,12 @@ pub async fn fetch_object<C: Connector>(
             t.request_target().0
         )));
     }
+    let chunked = header_value(&h, "transfer-encoding")
+        .map(|v| v.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false);
+    let stated: Option<u64> = header_value(&h, "content-length")
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|_| !chunked);
     // A caller that put a `Range:` in the headers wants that slice and nothing
     // else: a 200 is the whole object, and a 206 from the wrong offset would be
     // written as if it were the right one.
@@ -1015,28 +1080,8 @@ pub async fn fetch_object<C: Connector>(
                 format!("server ignored the Range request and answered {status}"),
             ));
         }
-        let first = header_value(&h, "content-range")
-            .as_deref()
-            .and_then(parse_content_range_start)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "206 without a parsable Content-Range",
-                )
-            })?;
-        if first != lo {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("206 Content-Range starts at {first}, requested {lo}"),
-            ));
-        }
+        span_answered(header_value(&h, "content-range").as_deref(), lo, stated)?;
     }
-    let chunked = header_value(&h, "transfer-encoding")
-        .map(|v| v.to_ascii_lowercase().contains("chunked"))
-        .unwrap_or(false);
-    let stated: Option<u64> = header_value(&h, "content-length")
-        .and_then(|v| v.trim().parse().ok())
-        .filter(|_| !chunked);
     let server_will_close = header_value(&h, "connection")
         .map(|v| v.to_ascii_lowercase().contains("close"))
         .unwrap_or(false)
@@ -1080,6 +1125,7 @@ pub async fn fetch_object<C: Connector>(
                     need_size = false;
                     continue;
                 }
+                chunk_line_fits(pending.len())?;
             } else if !pending.is_empty() {
                 let take = (remaining as usize).min(pending.len());
                 w.write_all(&pending[..take]).await?;
@@ -1372,10 +1418,36 @@ async fn read_error_body<S: tokio::io::AsyncRead + Unpin>(s: &mut S, head: &mut 
     .await;
 }
 
+/// Times a probe request from being written to its first response byte.
+struct FirstByte<'t> {
+    telemetry: Option<(Arc<crate::telemetry::Telemetry>, &'t Target)>,
+    asked: Instant,
+}
+
+impl<'t> FirstByte<'t> {
+    fn start(telemetry: Option<Arc<crate::telemetry::Telemetry>>, t: &'t Target) -> Self {
+        Self {
+            telemetry: telemetry.map(|tel| (tel, t)),
+            asked: Instant::now(),
+        }
+    }
+
+    fn arrived(&mut self) {
+        if let Some((tel, t)) = self.telemetry.take() {
+            tel.record(
+                t,
+                crate::telemetry::Phase::ProbeFirstByte,
+                self.asked.elapsed(),
+            );
+        }
+    }
+}
+
 pub async fn probe_via_get<C: Connector>(c: &C, t: &Target) -> io::Result<Probe> {
     let mut s = c.connect(t).await?;
     let req = build_request_head("GET", t, Some((0, 0)));
     s.write_all(req.as_bytes()).await?;
+    let mut first_byte = FirstByte::start(c.telemetry(), t);
 
     let mut head = Vec::new();
     let mut buf = vec![0u8; 4096];
@@ -1393,6 +1465,7 @@ pub async fn probe_via_get<C: Connector>(c: &C, t: &Target) -> io::Result<Probe>
         if n == 0 {
             break;
         }
+        first_byte.arrived();
         head.extend_from_slice(&buf[..n]);
         if find_crlf2(&head).is_some() || head.len() > 64 * 1024 {
             break;
@@ -1639,6 +1712,7 @@ pub async fn probe<C: Connector>(c: &C, t: &Target) -> io::Result<Probe> {
     // ends — no draining, no risk of leaving unread bytes for the next request.
     let req = build_request_head_disp("HEAD", t, None, Disposition::Reuse);
     s.write_all(req.as_bytes()).await?;
+    let mut first_byte = FirstByte::start(c.telemetry(), t);
     let mut buf = Vec::new();
     // Read only until the header block ends, rather than to EOF.
     //
@@ -1654,7 +1728,10 @@ pub async fn probe<C: Connector>(c: &C, t: &Target) -> io::Result<Probe> {
         }
         match s.read(&mut chunk).await {
             Ok(0) => break find_crlf2(&buf),
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                first_byte.arrived();
+                buf.extend_from_slice(&chunk[..n]);
+            }
             // A server may close without sending TLS `close_notify`, which rustls
             // reports as UnexpectedEof. That is a protocol impoliteness, not a
             // failed request: if the header block already arrived, the response is
@@ -1900,6 +1977,7 @@ pub(crate) async fn fetch_range<C: Connector>(
     // repair that gives this connection's tail away lowers it, and the loop stops
     // there instead of racing the taker for the same bytes. See `Watermark`.
     let hi = bound.get();
+    let tel = c.telemetry();
 
     // Reuse an idle connection to this endpoint when one is available. This is the
     // difference between n ranges costing n handshakes and costing one; see
@@ -2020,31 +2098,25 @@ pub(crate) async fn fetch_range<C: Connector>(
     if matches!(status, 200 | 206) {
         reject_content_encoding(&head_str)?;
     }
-    match status {
+    let chunked = header_value(&head_str, "transfer-encoding")
+        .map(|v| v.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false);
+    let stated: Option<u64> = header_value(&head_str, "content-length")
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|_| !chunked);
+    // Where this response stops, which may be short of `hi`.
+    let end = match status {
         206 => {
-            let first = content_range
-                .as_deref()
-                .and_then(parse_content_range_start)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "206 without a parsable Content-Range",
-                    )
-                })?;
-            if first != lo {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("206 Content-Range starts at {first}, requested {lo}"),
-                ));
-            }
+            let span = span_answered(content_range.as_deref(), lo, stated)?;
+            t.check_representation(&head_str, span.total)?;
+            span.end
         }
         200 => {
+            t.check_representation(&head_str, stated)?;
             if lo != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("server ignored Range and sent 200 for a request from offset {lo}"),
-                ));
+                return Err(RangeFault::Ignored { from: lo }.into());
             }
+            stated.unwrap_or(hi)
         }
         // Admission control: the server is telling us to slow down. Surface the
         // requested delay so the caller can honour it rather than retrying
@@ -2097,17 +2169,27 @@ pub(crate) async fn fetch_range<C: Connector>(
                 },
             ));
         }
-    }
+    };
 
     // A chunked body carries size lines interleaved with the data. Writing the raw
     // stream to disk would embed those lines IN the file, so they must be stripped.
     // jsDelivr answers range requests this way, which is legal: RFC 9112 allows
     // chunked with 206.
-    let chunked = header_value(&head_str, "transfer-encoding")
-        .map(|v| v.to_ascii_lowercase().contains("chunked"))
-        .unwrap_or(false);
     if chunked {
-        return stream_chunked(s, conn, lo, bound, &head[body_start..], sink, tx, t0, pace).await;
+        return stream_chunked(
+            s,
+            conn,
+            lo,
+            end,
+            bound,
+            &head[body_start..],
+            sink,
+            tx,
+            t0,
+            pace,
+            tel.as_deref(),
+        )
+        .await;
     }
 
     let mut off = lo;
@@ -2116,11 +2198,16 @@ pub(crate) async fn fetch_range<C: Connector>(
     // Body bytes that came in with the headers and are past the far end we asked
     // for. There should never be any — a 206's body is exactly the range — so
     // their presence means the response is not framed the way this code believes,
-    // and the socket must not be offered for reuse.
-    let mut over_read = false;
+    // and the socket must not be offered for reuse. A response that announces
+    // more than was asked for is the same thing said in advance.
+    let mut over_read = end > hi;
     if !first_body.is_empty() {
-        let take = first_body.len().min((hi - off) as usize);
-        over_read = first_body.len() > take;
+        let take = first_body.len().min((hi.min(end) - off) as usize);
+        over_read |= first_body.len() > take;
+        if let Some(tel) = &tel {
+            tel.add_read(first_body.len() as u64);
+            tel.add_written(take as u64);
+        }
         // These bytes arrived alongside the headers and are as real as any other:
         // they are charged against the cap too, or a small object could be
         // delivered entirely unshaped in the header read.
@@ -2152,7 +2239,7 @@ pub(crate) async fn fetch_range<C: Connector>(
     // instead of its own response headers — 64 KiB of body, no header block, and
     // a "header too large" failure on a perfectly healthy endpoint. Repairs
     // cluster in the endgame, so this fired hardest exactly where users saw it.
-    let mut cur_hi = hi;
+    let mut cur_hi = hi.min(end);
     let mut deferred: Option<io::Error> = None;
     while off < cur_hi {
         if let Some(e) = deferred.take() {
@@ -2165,11 +2252,14 @@ pub(crate) async fn fetch_range<C: Connector>(
         }
         let (n, err) = drain_ready(&mut s, &mut buf[..want], n);
         deferred = err;
+        if let Some(tel) = &tel {
+            tel.add_read(n as u64);
+        }
         // A repair may have moved the far end while this read was parked. Re-read
         // before crediting, and clamp: bytes past the new bound belong to whichever
         // connection was given them, so writing them here would double-count
         // coverage and reintroduce the duplicate-span cost this exists to remove.
-        cur_hi = bound.get();
+        cur_hi = bound.get().min(end);
         let n = n.min(cur_hi.saturating_sub(off) as usize);
         if n == 0 {
             break;
@@ -2180,6 +2270,9 @@ pub(crate) async fn fetch_range<C: Connector>(
         // average.
         pace.wait(n as u64).await;
         sink.write_at(off, &buf[..n])?;
+        if let Some(tel) = &tel {
+            tel.add_written(n as u64);
+        }
         let at_off = off;
         off += n as u64;
         let now = Instant::now();
@@ -2198,7 +2291,8 @@ pub(crate) async fn fetch_range<C: Connector>(
         .map(|v| v.to_ascii_lowercase().contains("close"))
         .unwrap_or(false);
     if let Some(p) = pool.as_ref() {
-        if may_pool(status, over_read, server_will_close, shrunk, off, hi_final) {
+        let body_end = hi_final.min(end);
+        if may_pool(status, over_read, server_will_close, shrunk, off, body_end) {
             p.put(&t, s);
         }
     }
@@ -2207,16 +2301,28 @@ pub(crate) async fn fetch_range<C: Connector>(
     // stopped because the remainder was handed to another connection. The
     // peer closing early IS a truncation, and `UnexpectedEof` is retryable:
     // returning Ok here once let a short read pass as a delivered range.
-    let hi = hi_final;
-    if off < hi {
+    if off < hi_final.min(end) {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             format!(
                 "connection closed after {} of {} bytes of the requested range",
                 off - lo,
-                hi - lo
+                hi_final - lo
             ),
         ));
+    }
+    delivered(lo, off, hi_final)
+}
+
+/// The verdict on a response read to its own end: `[lo, off)` arrived, and the
+/// connection still owns up to `hi`.
+fn delivered(lo: u64, off: u64, hi: u64) -> io::Result<()> {
+    if off < hi {
+        return Err(RangeFault::Short {
+            got: off - lo,
+            asked: hi - lo,
+        }
+        .into());
     }
     Ok(())
 }
@@ -2265,18 +2371,20 @@ pub(crate) async fn stream_chunked<S>(
     mut s: S,
     conn: usize,
     lo: u64,
+    end: u64,
     bound: crate::Watermark,
     initial: &[u8],
     sink: Arc<SparseSink>,
     tx: mpsc::UnboundedSender<Arrival>,
     t0: Instant,
     pace: Pace,
+    tel: Option<&crate::telemetry::Telemetry>,
 ) -> io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     // Same discipline as the plain-body path: the far end can move under us.
-    let mut hi = bound.get();
+    let mut hi = bound.get().min(end);
     enum St {
         Size,
         Data(u64),
@@ -2322,6 +2430,7 @@ where
             match &mut state {
                 St::Size => {
                     let Some(nl) = buf.find_crlf() else {
+                        chunk_line_fits(buf.len())?;
                         break;
                     };
                     // A chunk-extension may follow a semicolon; the size is before it.
@@ -2351,6 +2460,10 @@ where
                     // range request with more than was asked for.
                     let room = (hi.saturating_sub(off)) as usize;
                     let write = take.min(room);
+                    if let Some(tel) = tel {
+                        tel.add_read(take as u64);
+                        tel.add_written(write as u64);
+                    }
                     if write > 0 {
                         sink.write_at(off, &buf.data()[..write])?;
                         // Accumulate rather than sending one Arrival per chunk.
@@ -2395,7 +2508,11 @@ where
                 }
                 St::Done => {
                     flush_pending!();
-                    return Ok(());
+                    let owed = bound.get();
+                    if off < owed.min(end) {
+                        return Err(ended_early(lo, off, owed));
+                    }
+                    return delivered(lo, off, owed);
                 }
             }
         }
@@ -2405,9 +2522,10 @@ where
         // `St::Data` arm above then stops writing at the new boundary, and the
         // early-exit below ends the stream rather than draining a body whose tail
         // now belongs to another connection.
-        hi = bound.get();
+        let owed = bound.get();
+        hi = owed.min(end);
         if off >= hi {
-            return Ok(());
+            return delivered(lo, off, owed);
         }
         // Shape the same way the unframed path does: cap the read size so one
         // pause stays short, then pay for the bytes as they come off the wire.
@@ -2432,19 +2550,40 @@ where
             // only what genuinely never arrived.
             flush_pending!();
             return match state {
-                St::Done => Ok(()),
-                _ => Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!(
-                        "chunked body ended early: {} of {} bytes",
-                        off - lo,
-                        hi - lo
-                    ),
-                )),
+                St::Done => delivered(lo, off, bound.get()),
+                _ => Err(ended_early(lo, off, hi)),
             };
         }
         buf.extend(&read_buf[..n]);
     }
+}
+
+fn ended_early(lo: u64, off: u64, hi: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        format!(
+            "chunked body ended early: {} of {} bytes",
+            off - lo,
+            hi - lo
+        ),
+    )
+}
+
+/// The longest chunk-size line, extension included, worth waiting for the end of.
+///
+/// The line is buffered until its CRLF arrives, so without a limit a server
+/// that never sends one decides how much memory this process uses.
+pub const MAX_CHUNK_LINE: usize = 16 * 1024;
+
+/// Refuse a chunk-size line that has run past [`MAX_CHUNK_LINE`] unfinished.
+pub fn chunk_line_fits(buffered: usize) -> io::Result<()> {
+    if buffered > MAX_CHUNK_LINE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "chunk size line too long",
+        ));
+    }
+    Ok(())
 }
 
 /// Trim ASCII whitespace from both ends of a byte slice.
@@ -2731,7 +2870,9 @@ fn retarget(prev: &Target, location: &str) -> Option<Target> {
         // One rule for what a hop may carry, shared with the probe chains: the
         // agent and ordinary headers always, the origin's credentials only
         // while the chain is still on it.
-        Some(next.with_headers_from(prev, prev.headers.clone(), prev.agent.clone()))
+        let mut next = next.with_headers_from(prev, prev.headers.clone(), prev.agent.clone());
+        next.expected.clone_from(&prev.expected);
+        Some(next)
     };
     if let Some(rest) = loc.strip_prefix("https://") {
         return absolute(true, rest);
@@ -2814,11 +2955,58 @@ fn range_header_start(line: &str) -> Option<u64> {
     spec.split('-').next()?.trim().parse().ok()
 }
 
-/// First byte position of a `Content-Range: bytes <first>-<last>/<len>` header.
-fn parse_content_range_start(v: &str) -> Option<u64> {
+/// `Content-Range: bytes <first>-<last>/<total>`, with `end` one past `last`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AnsweredSpan {
+    first: u64,
+    end: u64,
+    total: Option<u64>,
+}
+
+fn parse_content_range(v: &str) -> Option<AnsweredSpan> {
     let rest = v.trim().strip_prefix("bytes")?.trim_start();
-    let first = rest.split('-').next()?.trim();
-    first.parse().ok()
+    let (span, total) = rest.split_once('/').unwrap_or((rest, "*"));
+    let (first, last) = span.split_once('-')?;
+    let first: u64 = first.trim().parse().ok()?;
+    let last: u64 = last.trim().parse().ok()?;
+    if last < first {
+        return None;
+    }
+    Some(AnsweredSpan {
+        first,
+        end: last.checked_add(1)?,
+        total: total.trim().parse().ok(),
+    })
+}
+
+/// The span a `206` says it carries, held against what was asked for and
+/// against its own `Content-Length`.
+///
+/// The two lengths describe one body. When they differ there is no telling
+/// which bytes these are, and written at `lo` they corrupt the file while every
+/// length check passes.
+fn span_answered(
+    content_range: Option<&str>,
+    lo: u64,
+    content_length: Option<u64>,
+) -> io::Result<AnsweredSpan> {
+    let wrong = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+    let span = content_range
+        .and_then(parse_content_range)
+        .ok_or_else(|| wrong("206 without a parsable Content-Range".into()))?;
+    if span.first != lo {
+        return Err(wrong(format!(
+            "206 Content-Range starts at {}, requested {lo}",
+            span.first
+        )));
+    }
+    let spanned = span.end - span.first;
+    if let Some(n) = content_length.filter(|&n| n != spanned) {
+        return Err(wrong(format!(
+            "206 Content-Length is {n}, but its Content-Range spans {spanned} bytes"
+        )));
+    }
+    Ok(span)
 }
 
 /// Offset of the first CRLF, or None. Used for chunk-size lines.
@@ -3244,6 +3432,90 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn a_partial_response_must_describe_the_body_it_carries() {
+        let ok = |v: &str, lo, n| span_answered(Some(v), lo, n);
+        let whole = ok("bytes 10-19/100", 10, Some(10)).unwrap();
+        assert_eq!((whole.end, whole.total), (20, Some(100)));
+        assert_eq!(ok("bytes 10-14/*", 10, None).unwrap().total, None);
+        for (value, lo, length) in [
+            ("bytes 0-9/100", 10, None),
+            ("bytes 10-9/100", 10, None),
+            ("bytes 10-/100", 10, None),
+            ("bytes */100", 10, None),
+            ("bytes 10-19/100", 10, Some(9)),
+            ("bytes 10-18446744073709551615/*", 10, None),
+        ] {
+            let e = ok(value, lo, length).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{value}");
+        }
+        assert!(span_answered(None, 0, None).is_err());
+    }
+
+    #[test]
+    fn only_a_strong_tag_or_a_length_says_the_object_changed() {
+        let expected = |etag: Option<&str>| Target {
+            expected: Some(crate::Representation {
+                size: Some(100),
+                etag: etag.map(str::to_string),
+            }),
+            ..Target::direct("h", 80, "/")
+        };
+        let head = |tag: &str| format!("HTTP/1.1 206 P\r\nETag: {tag}\r\n\r\n");
+        let t = expected(Some("\"a\""));
+        assert!(t.check_representation(&head("\"a\""), Some(100)).is_ok());
+        assert!(t.check_representation(&head("W/\"b\""), None).is_ok());
+        assert!(t
+            .check_representation("HTTP/1.1 206 P\r\n\r\n", None)
+            .is_ok());
+        assert!(t.check_representation(&head("\"b\""), Some(100)).is_err());
+        assert!(t.check_representation(&head("\"a\""), Some(101)).is_err());
+        assert!(expected(None)
+            .check_representation(&head("\"b\""), Some(100))
+            .is_ok());
+    }
+
+    /// Every reader of a chunked body buffers the size line until it ends.
+    #[tokio::test]
+    async fn a_chunk_size_line_that_never_ends_is_refused() {
+        let port = scripted_origin(|_, range| {
+            let mut r = match range {
+                Some((lo, hi)) => format!(
+                    "HTTP/1.1 206 P\r\nContent-Range: bytes {lo}-{hi}/100\r\nTransfer-Encoding: chunked\r\n\r\n"
+                ),
+                None => "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".into(),
+            }
+            .into_bytes();
+            r.extend_from_slice(b"5;x=");
+            r.resize(r.len() + (4 << 20), b'y');
+            r
+        });
+        let dir = std::env::temp_dir().join(format!("hya-net-line-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("o");
+        let out = out.to_str().unwrap();
+        let t = Target::direct("127.0.0.1", port, "/o");
+        let count = AtomicU64::new(0);
+        let pace = Pace::unlimited();
+        let sink = Arc::new(SparseSink::create(out, 100).unwrap());
+        let connector = Arc::new(crate::TcpConnector);
+        let ranged = fetch_range_retry(connector.clone(), t.clone(), 0, 100, sink, 1, 5.0).await;
+        let object = fetch_object(connector.as_ref(), &t, out, &count, None, &pace, None).await;
+        let stream =
+            fetch_streaming_observed(connector.as_ref(), &t, out, &count, None, &pace).await;
+        for (name, e) in [
+            ("range", ranged.err()),
+            ("object", object.err()),
+            ("stream", stream.err()),
+        ] {
+            let e = e
+                .unwrap_or_else(|| panic!("{name} accepted it"))
+                .to_string();
+            assert!(e.contains("chunk size line too long"), "{name}: {e}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A caller that asked for a byte range gets exactly that range: a 200 is
     /// the whole object, and a 206 from another offset is the wrong bytes.
     #[tokio::test]
@@ -3491,12 +3763,14 @@ mod tests {
                 client,
                 0,
                 0,
+                u64::MAX,
                 crate::Watermark::fixed(12),
                 head,
                 sink.clone(),
                 tx,
                 Instant::now(),
                 Pace::unlimited(),
+                None,
             )
             .await;
             assert!(r.is_ok(), "split at {split} failed: {r:?}");
@@ -3515,6 +3789,45 @@ mod tests {
             assert_eq!(total, 12, "split at {split}: arrivals must sum to the body");
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    /// Payload past a lowered far end is read off the wire and never written, and
+    /// the telemetry has to say so: that gap is what a repair costs.
+    #[tokio::test]
+    async fn chunked_payload_past_a_lowered_far_end_counts_as_read_but_not_written() {
+        use tokio::io::duplex;
+
+        let body: &[u8] = b"5\r\nhello\r\n7\r\n world!\r\n0\r\n\r\n";
+        let (mut server, client) = duplex(64);
+        let writer = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = server.write_all(body).await;
+            let _ = server.shutdown().await;
+        });
+        let path = std::env::temp_dir().join("hydra_chunk_telemetry.bin");
+        let sink = Arc::new(SparseSink::create(&path.to_string_lossy(), 12).unwrap());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let tel = crate::telemetry::Telemetry::new(Instant::now());
+        let r = stream_chunked(
+            client,
+            0,
+            0,
+            u64::MAX,
+            crate::Watermark::fixed(8),
+            &[],
+            sink,
+            tx,
+            Instant::now(),
+            Pace::unlimited(),
+            Some(&tel),
+        )
+        .await;
+        assert!(r.is_ok(), "{r:?}");
+        writer.await.unwrap();
+        let report = tel.report();
+        assert_eq!(report.payload_bytes_read, 12);
+        assert_eq!(report.payload_bytes_written, 8);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A connection whose far end was lowered mid-body must not be pooled.
@@ -3598,12 +3911,14 @@ mod tests {
             client,
             0,
             0,
+            u64::MAX,
             crate::Watermark::fixed(12),
             b"",
             sink,
             tx,
             Instant::now(),
             Pace::unlimited(),
+            None,
         )
         .await;
         assert!(
@@ -3708,12 +4023,14 @@ mod tests {
             stream,
             0,
             0,
+            u64::MAX,
             crate::Watermark::fixed(12),
             b"",
             sink,
             tx,
             Instant::now(),
             Pace::unlimited(),
+            None,
         )
         .await;
         assert_eq!(r.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
@@ -4149,7 +4466,7 @@ mod host_header_tests {
     /// `s3q.ait.dtu.dk:9000` hands out SigV4 presigned URLs, and SigV4 signs
     /// `host`. Sending `Host: s3q.ait.dtu.dk` for a signature minted over
     /// `s3q.ait.dtu.dk:9000` is a different canonical request, so the store
-    /// answered `SignatureDoesNotMatch` — on a URL curl fetched from the same
+    /// answered `SignatureDoesNotMatch` — on a URL other clients fetched from the same
     /// machine a second later. Every object store on a non-default port was
     /// unreachable, and the error blamed the signature rather than the client.
     #[test]

@@ -719,6 +719,21 @@ fn an_http_error_status_is_reported_with_the_status_attached() {
 
 #[test]
 fn state_survives_the_engine_that_created_it() {
+    survive_a_restart("persist", |_| {});
+}
+
+/// The range map outlives the file it describes. Believed on its own, it left
+/// zeros where the lost bytes had been and reported the job as completed.
+#[test]
+fn a_restored_job_whose_file_is_gone_fetches_everything_again() {
+    survive_a_restart("persist-gone", |out| std::fs::remove_file(out).unwrap());
+    survive_a_restart("persist-cut", |out| {
+        let f = std::fs::OpenOptions::new().write(true).open(out).unwrap();
+        f.set_len(1000).unwrap();
+    });
+}
+
+fn survive_a_restart(name: &str, between: impl Fn(&std::path::Path)) {
     let body = make_body(1024 * 1024);
     let origin = serve(
         body.clone(),
@@ -728,7 +743,7 @@ fn state_survives_the_engine_that_created_it() {
             ..Behaviour::default()
         },
     );
-    let dir = scratch("persist");
+    let dir = scratch(name);
     let state = CString::new(dir.join("state.json").to_string_lossy().into_owned()).unwrap();
     let out = dir.join("resumable.bin");
     let url = origin.url("/resumable.bin");
@@ -779,6 +794,8 @@ fn state_survives_the_engine_that_created_it() {
         dir.join("state.json").exists(),
         "shutdown must write the state file"
     );
+
+    between(&out);
 
     // ---- second engine: restore and finish --------------------------------
     let mut cfg: hydra_engine_config_t = unsafe { std::mem::zeroed() };
@@ -2117,6 +2134,158 @@ fn cancelling_a_job_that_never_started_does_not_delete_a_pre_existing_file() {
     );
 }
 
+fn ask_to_cancel_and_remove(h: &Harness, id: hydra_job_id_t) {
+    let mode = hydra_cancel_mode_t::HYDRA_CANCEL_REMOVE_PARTIAL as u32;
+    assert_eq!(
+        unsafe { hydra_job_cancel(h.engine, id, mode) },
+        hydra_error_code_t::HYDRA_OK
+    );
+}
+
+fn cancel_removing(h: &Harness, id: hydra_job_id_t) {
+    ask_to_cancel_and_remove(h, id);
+    let ev = await_terminal(h, id, Duration::from_secs(20));
+    assert_eq!(ev.kind, hydra_event_type_t::HYDRA_EVENT_CANCELLED);
+}
+
+fn slow_origin(ranges: bool) -> support::Origin {
+    serve(
+        make_body(1024 * 1024),
+        Behaviour {
+            ranges,
+            delay_ms: 25,
+            chunk: 16 * 1024,
+            ..Behaviour::default()
+        },
+    )
+}
+
+#[test]
+fn cancelling_before_the_job_wrote_anything_keeps_the_file_at_its_destination() {
+    let origin = slow_origin(true);
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let h = harness("cancel-precious", false, |c| c.max_jobs = 1);
+    let precious = h.dir.join("precious.bin");
+    std::fs::write(&precious, b"the host's own file").unwrap();
+    let kept = |when: &str| {
+        assert_eq!(
+            std::fs::read(&precious).ok().as_deref(),
+            Some(&b"the host's own file"[..]),
+            "{when}"
+        );
+    };
+
+    let ahead = make_job(&h, &origin.url("/a"), &h.dir.join("a.bin"), |_| {});
+    unsafe { hydra_job_start(h.engine, ahead) };
+    let downloading = hydra_job_state_t::HYDRA_JOB_DOWNLOADING;
+    await_state(&h, ahead, downloading, Duration::from_secs(20));
+    let queued = make_job(&h, &origin.url("/b"), &precious, |_| {});
+    unsafe { hydra_job_start(h.engine, queued) };
+    let waiting = hydra_job_state_t::HYDRA_JOB_QUEUED;
+    await_state(&h, queued, waiting, Duration::from_secs(5));
+    cancel_removing(&h, queued);
+    kept("while queued");
+    cancel_removing(&h, ahead);
+
+    let url = format!("http://{}/x", silent.local_addr().unwrap());
+    let resolving = make_job(&h, &url, &precious, |_| {});
+    unsafe { hydra_job_start(h.engine, resolving) };
+    let asking = hydra_job_state_t::HYDRA_JOB_RESOLVING;
+    await_state(&h, resolving, asking, Duration::from_secs(5));
+    ask_to_cancel_and_remove(&h, resolving);
+    drop(silent);
+    await_terminal(&h, resolving, Duration::from_secs(20));
+    kept("while waiting for the server");
+}
+
+#[test]
+fn a_job_moved_to_an_occupied_path_does_not_own_the_file_there() {
+    let origin = slow_origin(true);
+    let h = harness("cancel-moved", false, |c| c.max_connections = 1);
+    let first = h.dir.join("first.bin");
+    let precious = h.dir.join("precious.bin");
+    std::fs::write(&precious, b"the host's own file").unwrap();
+    let id = make_job(&h, &origin.url("/a"), &first, |_| {});
+    unsafe { hydra_job_start(h.engine, id) };
+    let downloading = hydra_job_state_t::HYDRA_JOB_DOWNLOADING;
+    await_state(&h, id, downloading, Duration::from_secs(20));
+    unsafe { hydra_job_pause(h.engine, id) };
+    let paused = hydra_job_state_t::HYDRA_JOB_PAUSED;
+    await_state(&h, id, paused, Duration::from_secs(20));
+
+    let to = CString::new(precious.to_string_lossy().into_owned()).unwrap();
+    assert_eq!(
+        unsafe { hydra_job_set_output_path(h.engine, id, to.as_ptr()) },
+        hydra_error_code_t::HYDRA_OK
+    );
+    cancel_removing(&h, id);
+    assert_eq!(std::fs::read(&precious).unwrap(), b"the host's own file");
+}
+
+#[test]
+fn a_cancelled_stream_without_ranges_leaves_no_partial_file() {
+    let origin = slow_origin(false);
+    let h = harness("cancel-stream", false, |_| {});
+    let out = h.dir.join("stream.bin");
+    let id = make_job(&h, &origin.url("/a"), &out, |_| {});
+    unsafe { hydra_job_start(h.engine, id) };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !out.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stream never began"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cancel_removing(&h, id);
+    assert!(!out.exists());
+}
+
+fn ftp_through(kind: hydra_proxy_type_t) -> (hydra_event_t, bool, bool) {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let h = harness("ftp-proxy", false, |_| {});
+    let host = CString::new("127.0.0.1").unwrap();
+    let pc = hydra_proxy_config_t {
+        kind: kind as u32,
+        port: proxy.local_addr().unwrap().port(),
+        reserved: [0; 2],
+        host: host.as_ptr(),
+        username: std::ptr::null(),
+        password: std::ptr::null(),
+    };
+    let url = format!("ftp://{}/f.bin", server.local_addr().unwrap());
+    let id = make_job(&h, &url, &h.dir.join("f.bin"), |c| {
+        c.proxy = &pc;
+        c.max_retries = 0;
+    });
+    unsafe { hydra_job_start(h.engine, id) };
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut asked_proxy = false;
+    while !asked_proxy && std::time::Instant::now() < deadline {
+        asked_proxy = proxy.accept().is_ok();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(proxy);
+    let ev = await_terminal(&h, id, Duration::from_secs(20));
+    (ev, server.accept().is_ok(), asked_proxy)
+}
+
+#[test]
+fn ftp_never_goes_around_a_configured_proxy() {
+    let (ev, direct, _) = ftp_through(hydra_proxy_type_t::HYDRA_PROXY_HTTP);
+    assert!(!direct, "the server saw a direct connection");
+    assert_eq!(ev.kind, hydra_event_type_t::HYDRA_EVENT_FAILED);
+    assert_eq!(ev.error, hydra_error_code_t::HYDRA_ERR_UNSUPPORTED);
+
+    let (_, direct, asked_proxy) = ftp_through(hydra_proxy_type_t::HYDRA_PROXY_SOCKS5);
+    assert!(!direct, "the server saw a direct connection");
+    assert!(asked_proxy, "the SOCKS proxy was not used");
+}
+
 #[test]
 fn an_http_proxy_login_is_sent_as_proxy_authorization() {
     let body = make_body(64 * 1024);
@@ -2376,6 +2545,55 @@ fn an_oversized_metalink_file_is_refused_before_it_is_read() {
     );
     assert!(doc.is_null());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Ranges stop being usable after the job has started: the server drops
+/// support for them, or the object behind the URL is replaced. The bytes held
+/// cannot be completed, so the job fetches the object in one plain request.
+#[test]
+fn a_job_whose_ranges_stop_working_finishes_in_one_request() {
+    let body = make_body(6 * 1024 * 1024);
+    let cases = [
+        (
+            "ranges-dropped",
+            Behaviour {
+                ranges_until: Some(2),
+                ..Behaviour::default()
+            },
+        ),
+        (
+            "object-replaced",
+            Behaviour {
+                retag_after: Some(2),
+                ..Behaviour::default()
+            },
+        ),
+    ];
+    for (name, behaviour) in cases {
+        let origin = serve(body.clone(), behaviour);
+        let h = harness(name, false, |c| c.max_connections = 4);
+        let out = h.dir.join("whole.bin");
+        let id = make_job(&h, &origin.url("/whole.bin"), &out, |c| {
+            c.adaptive = 0;
+            c.max_connections = 4;
+        });
+        assert_eq!(
+            unsafe { hydra_job_start(h.engine, id) },
+            hydra_error_code_t::HYDRA_OK
+        );
+        let ev = await_terminal(&h, id, Duration::from_secs(60));
+        assert_eq!(
+            ev.kind,
+            hydra_event_type_t::HYDRA_EVENT_COMPLETED,
+            "{name}: {}",
+            last_error()
+        );
+        assert_eq!(
+            sha256(&std::fs::read(&out).unwrap()),
+            sha256(&body),
+            "{name}"
+        );
+    }
 }
 
 // ------------------------------------------------- expired-link recovery

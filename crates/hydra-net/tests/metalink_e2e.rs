@@ -10,9 +10,14 @@
 use hya_core::{Scheduler, Source, SourcePlan};
 use hya_net::origin::{byte_at, OriginSet};
 use hya_net::polite::Pace;
-use hya_net::{Reserve, SparseSink, Target};
-use std::sync::atomic::Ordering;
+use hya_net::{Connector, Reserve, SparseSink, Target};
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 
 fn tgt(port: u16) -> Target {
     Target::direct("127.0.0.1", port, "/obj")
@@ -49,10 +54,81 @@ fn verify(path: &str, size: u64) -> Result<(), String> {
     }
 }
 
+/// The origins, counting how many connections to one port are open at once.
+///
+/// An origin's own count is of every connection ever made, and one that closes
+/// after each response is reconnected to for each range.
+struct Gauge {
+    net: OriginSet,
+    port: u16,
+    open: Arc<AtomicUsize>,
+    peak: AtomicUsize,
+}
+
+struct Gauged {
+    stream: DuplexStream,
+    open: Option<Arc<AtomicUsize>>,
+}
+
+impl Drop for Gauged {
+    fn drop(&mut self) {
+        if let Some(open) = &self.open {
+            open.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl AsyncRead for Gauged {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Gauged {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+impl Connector for Gauge {
+    type Stream = Gauged;
+
+    fn connect<'a>(
+        &'a self,
+        t: &'a Target,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Gauged>> + Send + 'a>> {
+        Box::pin(async move {
+            let stream = self.net.connect(t).await?;
+            let open = (t.port == self.port).then(|| {
+                let now = self.open.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(now, Ordering::SeqCst);
+                self.open.clone()
+            });
+            Ok(Gauged { stream, open })
+        })
+    }
+}
+
 /// Run a transfer with a bench, returning the substitutions that happened.
 #[allow(clippy::too_many_arguments)]
-async fn run_with_bench(
-    net: Arc<OriginSet>,
+async fn run_with_bench<C: Connector>(
+    net: Arc<C>,
     targets: Vec<Target>,
     per: &[usize],
     size: u64,
@@ -171,15 +247,21 @@ async fn substitution_does_not_grow_the_socket_budget() {
     let net = Arc::new(OriginSet::new());
     let (dead, dead_ctl) = net.spawn(SIZE, 8 * 1024 * 1024);
     let (live, _live_ctl) = net.spawn(SIZE, 8 * 1024 * 1024);
-    let (spare, spare_ctl) = net.spawn(SIZE, 8 * 1024 * 1024);
+    let (spare, _) = net.spawn(SIZE, 8 * 1024 * 1024);
     dead_ctl.blackhole.store(true, Ordering::Relaxed);
 
     let out = std::env::temp_dir().join("hydra_metalink_budget.bin");
     let outs = out.to_string_lossy().to_string();
     let sched = Scheduler::new(SIZE, vec![src(4e6), src(4e6)], &[2, 2]).with_stall_timeout(0.5);
 
+    let gauge = Arc::new(Gauge {
+        net: net.as_ref().clone(),
+        port: spare,
+        open: Arc::default(),
+        peak: AtomicUsize::new(0),
+    });
     let (res, swaps) = run_with_bench(
-        net.clone(),
+        gauge.clone(),
         vec![tgt(dead), tgt(live)],
         &[2, 2],
         SIZE,
@@ -193,11 +275,8 @@ async fn substitution_does_not_grow_the_socket_budget() {
     verify(&outs, SIZE).expect("byte-exact");
     // Two connections were authorised for the dead source's slot; the
     // replacement inherits exactly those, so the spare never exceeds them.
-    assert!(
-        spare_ctl.connections.load(Ordering::Relaxed) <= 2,
-        "replacement opened {} connections against a budget of 2",
-        spare_ctl.connections.load(Ordering::Relaxed)
-    );
+    let peak = gauge.peak.load(Ordering::SeqCst);
+    assert!(peak <= 2, "{peak} connections against a budget of 2");
     if !swaps.is_empty() {
         assert_eq!(swaps[0].0, 0, "only the dead source's slot is reused");
     }

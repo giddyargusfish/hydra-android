@@ -16,8 +16,7 @@
 //! list. Two calls rather than one because the directory may not fit in the
 //! tail fetched speculatively. [`fetch_listing`] is the one caller of both
 //! that talks to a server — the tail, then the directory if it was not in
-//! the tail — so the GUI's Preview button and the CLI's `--preview` list an
-//! archive the same way and differ only in how they draw the result.
+//! the tail.
 //!
 //! Handles the parts of the format a listing needs and no more: ZIP64
 //! (archives past 4 GiB or 65 535 entries), archive comments, data prepended
@@ -358,8 +357,7 @@ impl std::error::Error for PeekError {}
 ///
 /// `total` must be the object's true size; it is the only way to know
 /// where the tail starts. Callers have it from the probe that found the
-/// object — or, in the GUI, from the transfer already running behind the
-/// dialog, which is what lets the listing skip the probe altogether.
+/// object.
 pub async fn fetch_listing<C: Connector>(
     c: &C,
     t: &Target,

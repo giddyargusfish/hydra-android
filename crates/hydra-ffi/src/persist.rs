@@ -99,6 +99,8 @@ struct JobRecord {
     #[serde(default)]
     held: Vec<(u64, u64)>,
     #[serde(default)]
+    wrote_output: bool,
+    #[serde(default)]
     created_at_ms: u64,
     #[serde(default)]
     started_at_ms: u64,
@@ -300,6 +302,7 @@ pub(crate) fn save(engine: &Arc<Engine>) -> Result<(), Detail> {
                     etag: g.fingerprint.as_ref().and_then(|f| f.etag.clone()),
                     last_modified: g.fingerprint.as_ref().and_then(|f| f.last_modified.clone()),
                     held: g.held.clone(),
+                    wrote_output: g.wrote_output,
                     created_at_ms: g.created_at_ms,
                     started_at_ms: g.started_at_ms,
                     finished_at_ms: g.finished_at_ms,
@@ -480,6 +483,8 @@ pub(crate) fn restore(engine: &Arc<Engine>) -> Result<usize, Detail> {
             });
         }
         g.held = normalize_held(r.held, r.size);
+        // A record from before the flag existed still shows bytes it holds.
+        g.wrote_output = r.wrote_output || !g.held.is_empty();
         g.created_at_ms = r.created_at_ms;
         g.started_at_ms = r.started_at_ms;
         g.finished_at_ms = r.finished_at_ms;
