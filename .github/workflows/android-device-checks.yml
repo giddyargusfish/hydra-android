@@ -1,0 +1,103 @@
+name: Android emulator checks
+
+on:
+  push:
+    branches: ['device-checks/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: "30.0.16248370"
+  ANDROID_API: "24"
+
+jobs:
+  emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install NDK and platform
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install "ndk;${NDK_VERSION}" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install Rust Android targets
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+
+      # Old and new builds share this runner's debug key, so one installs over the other.
+      - name: Build the 0.5.0 app and tests
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/checks
+          git worktree add /tmp/old hydrang-v0.5.0
+          cp -r android/app/src/androidTest /tmp/old/android/app/src/
+          cp android/app/build.gradle.kts /tmp/new-build.gradle.kts
+          cd /tmp/old
+          sed -i 's/^\(\s*\)versionName = \(.*\)$/\1versionName = \2\n\1testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"/' android/app/build.gradle.kts
+          sed -i 's/^\(\s*\)testImplementation(libs.junit)$/\1testImplementation(libs.junit)\n\1androidTestImplementation("androidx.test:runner:1.6.2")\n\1androidTestImplementation("androidx.test.ext:junit:1.2.1")/' android/app/build.gradle.kts
+          scripts/build-android-jni.sh
+          gradle -p android :app:assembleDebug :app:assembleDebugAndroidTest
+          cp android/app/build/outputs/apk/debug/*.apk /tmp/checks/old.apk
+          cp android/app/build/outputs/apk/androidTest/debug/*.apk /tmp/checks/old-test.apk
+
+      - name: Build this branch's app and tests
+        run: |
+          set -euo pipefail
+          scripts/build-android-jni.sh
+          gradle -p android :app:assembleDebug :app:assembleDebugAndroidTest
+          cp android/app/build/outputs/apk/debug/*.apk /tmp/checks/new.apk
+          cp android/app/build/outputs/apk/androidTest/debug/*.apk /tmp/checks/new-test.apk
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Start the check server
+        run: |
+          nohup python3 scripts/ci/check_server.py > /tmp/checks/server.log 2>&1 &
+          sleep 2
+          curl -sf http://127.0.0.1:8000/peak/none
+
+      - name: Run checks on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          disk-size: 4G
+          disable-animations: true
+          script: bash scripts/ci/device-checks.sh
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-check-results
+          path: |
+            /tmp/checks/summary.txt
+            /tmp/checks/checks.log
+            /tmp/checks/server.log

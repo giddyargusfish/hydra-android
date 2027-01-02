@@ -21,6 +21,7 @@ android {
         targetSdk = 36
         versionCode = 28
         versionName = "0.5.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // 32-bit x86 is left out because libhydrang is not built for it.
         // With -PabiSplits (release builds) the splits block below picks the ABIs instead.
@@ -106,4 +107,7 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
     // Plain JVM unit tests for the pure logic (retry backoff, pause reasons).
     testImplementation(libs.junit)
+    // Emulator checks (scripts/ci/device-checks.sh).
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }
