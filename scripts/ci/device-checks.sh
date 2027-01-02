@@ -16,6 +16,9 @@ run() { # label, class or class#method
     echo "PASS $1" >> "$APKS/summary.txt"
   else
     echo "FAIL $1" >> "$APKS/summary.txt"
+    # Readable without job logs: the first 1500 characters of the output, as an annotation.
+    msg=$(echo "$out" | grep -vE '^INSTRUMENTATION_(STATUS|RESULT|CODE)' | head -c 1500 | sed ':a;N;$!ba;s/%/%25/g;s/\r//g;s/\n/%0A/g')
+    echo "::error title=$1::$msg"
     status=1
   fi
 }
