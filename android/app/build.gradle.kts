@@ -19,8 +19,8 @@ android {
         applicationId = "io.github.giddyargusfish.hydrang"
         minSdk = 24
         targetSdk = 36
-        versionCode = 28
-        versionName = "0.5.0"
+        versionCode = 29
+        versionName = "0.6.0"
 
         // 32-bit x86 is left out because libhydrang is not built for it.
         // With -PabiSplits (release builds) the splits block below picks the ABIs instead.
