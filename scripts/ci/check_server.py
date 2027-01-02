@@ -7,6 +7,8 @@ GET /expire/<token>   GET /peak/<name>
 """
 import hashlib
 import re
+import select
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,6 +24,16 @@ def content(size):
             data = b"".join(hashlib.sha256(str(i).encode()).digest() for i in range(size // 32 + 1))
             cache[size] = data[:size]
         return cache[size]
+
+
+def open_by_client(sock):
+    """False once the client has closed, even if our thread has not noticed yet."""
+    try:
+        if not select.select([sock], [], [], 0)[0]:
+            return True
+        return sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) != b""
+    except (OSError, ValueError):
+        return False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -78,8 +90,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "HEAD":
             return
         with lock:
-            active[name] = active.get(name, 0) + 1
-            peak[name] = max(peak.get(name, 0), active[name])
+            # Count only transfers the client still holds open: a connection it
+            # dropped stays here until the next write fails, and would be counted twice.
+            active.setdefault(name, set()).add(self.connection)
+            peak[name] = max(peak.get(name, 0), sum(map(open_by_client, active[name])))
         try:
             step = max(1024, bps // 10) if bps else 65536
             pos = start
@@ -97,7 +111,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         finally:
             with lock:
-                active[name] -= 1
+                active[name].discard(self.connection)
 
 
 class Server(ThreadingHTTPServer):

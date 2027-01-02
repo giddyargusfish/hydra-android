@@ -50,11 +50,17 @@ class EngineChecksTest {
 
     @Test fun ceiling256() {
         val (id, out) = run("c256.bin", 64 * MB, 20_000, 256)
-        finish(engine, id, 400)
+        var reported = 0L
+        waitFor("job $id to finish", 400) {
+            reported = maxOf(reported, HydraNative.jobNumbers(engine, id)[6])
+            state(engine, id).isTerminal
+        }
+        finish(engine, id)
         verify(out, 64 * MB)
         val peak = Checks.peak("c256.bin")
-        android.util.Log.i("CHECK", "peak256=$peak")
-        assertTrue("peak $peak", peak in 17..256)
+        android.util.Log.i("CHECK", "peak256 server=$peak engine=$reported")
+        assertTrue("engine reported $reported", reported <= 256)
+        assertTrue("server peak $peak", peak in 17..256)
     }
 
     @Test fun pauseAndResume() {
